@@ -125,6 +125,7 @@ impl SubmissionClient {
             return Err(ClientSubmitError::InteractiveV2LoopbackOnly);
         }
         let stream = TcpStream::connect_timeout(&address, timeout)?;
+        stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         let mut client = Self {
@@ -419,6 +420,69 @@ impl SubmissionClient {
         )
     }
 
+    /// Above this combined parameter+SQL-text size, inlining into one
+    /// PREPARE frame stops being worthwhile relative to the server's
+    /// `CLIENT_MAX_CONTROL_BYTES` control-frame limit (64 KiB) once
+    /// base64-inflated (~4/3x) and JSON-wrapped; fall back to the chunked
+    /// path above that, which has no such limit (it streams).
+    const INLINE_SUBMIT_MAX_BYTES: usize = 16 * 1024;
+
+    /// Try the single-round-trip PREPARE-carries-everything-and-seals path
+    /// for a small plain `SqlText` submission. Returns
+    /// `Err(ServerRejected(_))` if the server doesn't understand the inline
+    /// fields (an old server), in which case the connection is still usable
+    /// and the caller should fall back to the chunked PREPARE/upload/SEAL
+    /// path on this same connection.
+    fn try_inline_prepare_and_seal(
+        &mut self,
+        requested_scope: &[u8],
+        parameters: &[u8],
+        sql_data: &[u8],
+        deadline_ms: u64,
+    ) -> Result<[u8; 16], ClientSubmitError> {
+        let empty_sha256: [u8; 32] = Sha256::digest([]).into();
+        let parameter_hash: [u8; 32] = Sha256::digest(parameters).into();
+        let sql_data_hash: [u8; 32] = Sha256::digest(sql_data).into();
+        let mut prepare = format!(
+            "{{\"submission_kind\":\"sql_text\",\"manifest_version\":0,\"manifest\":\"\",\"artifact_bytes\":\"0\",\"artifact_sha256\":\"{}\",\"parameter_bytes\":\"{}\",\"parameter_sha256\":\"{}\",\"sql_data_bytes\":\"{}\",\"sql_data_sha256\":\"{}\",\"scope_version\":1,\"requested_scope\":\"{}\",\"deadline_ms\":\"{deadline_ms}\",\"inline_submit\":true",
+            lower_hex(&empty_sha256),
+            parameters.len(),
+            lower_hex(&parameter_hash),
+            sql_data.len(),
+            lower_hex(&sql_data_hash),
+            encode_base64(requested_scope),
+        );
+        if !parameters.is_empty() {
+            prepare.push_str(&format!(
+                ",\"inline_parameters\":\"{}\"",
+                encode_base64(parameters)
+            ));
+        }
+        if !sql_data.is_empty() {
+            prepare.push_str(&format!(
+                ",\"inline_sql_data\":\"{}\"",
+                encode_base64(sql_data)
+            ));
+        }
+        prepare.push('}');
+        let response = self.exchange(3, prepare.into_bytes())?;
+        let fields = parse_flat_response(&response.payload)?;
+        let invocation_id = fields
+            .get("invocation_id")
+            .and_then(ResponseValue::as_string)
+            .and_then(decode_hex_array::<16>)
+            .ok_or(ClientSubmitError::InvalidResponse)?;
+        if fields.len() != 5
+            || !fields.contains_key("artifact_chunk_bytes")
+            || !fields.contains_key("parameter_chunk_bytes")
+            || !fields.contains_key("sql_data_chunk_bytes")
+            || fields.get("sealed") != Some(&ResponseValue::Boolean(true))
+        {
+            return Err(ClientSubmitError::InvalidResponse);
+        }
+        Ok(invocation_id)
+    }
+
     fn upload_sql_text_and_seal_bound(
         &mut self,
         requested_scope: &[u8],
@@ -439,6 +503,22 @@ impl SubmissionClient {
             self.protocol_major != 2 || transaction_id == [0; 16] || package_id == [0; 16]
         }) {
             return Err(ClientSubmitError::InvalidPackage);
+        }
+        // For a small plain (non-interactive-package) SqlText submission,
+        // try carrying the parameter/SQL-text bytes inline in the PREPARE
+        // frame itself, collapsing PREPARE + chunk upload(s) + SEAL into one
+        // round trip. An old server rejects the unrecognized field with a
+        // per-request error (the connection stays usable), so fall back to
+        // the chunked path below on that specific rejection.
+        if transaction_binding.is_none()
+            && parameters.len().saturating_add(sql_data.len()) <= Self::INLINE_SUBMIT_MAX_BYTES
+        {
+            match self.try_inline_prepare_and_seal(requested_scope, parameters, sql_data, deadline_ms)
+            {
+                Ok(invocation_id) => return Ok(invocation_id),
+                Err(ClientSubmitError::ServerRejected(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         let empty_sha256: [u8; 32] = Sha256::digest([]).into();
         let parameter_hash: [u8; 32] = Sha256::digest(parameters).into();
@@ -1068,6 +1148,20 @@ pub fn write_start_receipt(
     receipt_path: &std::path::Path,
     invocation_id: [u8; 16],
 ) -> Result<(), ClientSubmitError> {
+    write_start_receipt_timed(receipt_path, invocation_id).map(|_| ())
+}
+
+/// Same as `write_start_receipt`, but also reports how long each fsync-class
+/// syscall took, for latency instrumentation. Callers may reuse the same
+/// `receipt_path` across repeated invocations: the directory entry is only
+/// durably created (and fsynced) once per path; later reuses overwrite the
+/// file's fixed-length content in place and fsync only the file itself,
+/// since the directory entry's durability was already established by the
+/// call that created it.
+pub fn write_start_receipt_timed(
+    receipt_path: &std::path::Path,
+    invocation_id: [u8; 16],
+) -> Result<ReceiptFsyncTiming, ClientSubmitError> {
     let file_name = receipt_path
         .file_name()
         .ok_or(ClientSubmitError::InvalidPackage)?;
@@ -1080,14 +1174,44 @@ pub fn write_start_receipt(
         return Err(ClientSubmitError::InvalidPackage);
     }
     let path = parent.join(file_name);
-    let mut file = OpenOptions::new()
+    let created = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        .open(&path);
+    let (mut file, is_new) = match created {
+        Ok(file) => (file, true),
+        Err(ref error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = OpenOptions::new().write(true).truncate(true).open(&path)?;
+            (file, false)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if is_new {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(format!("PDBR1 {}\n", lower_hex(&invocation_id)).as_bytes())?;
+    let file_sync_started = std::time::Instant::now();
     file.sync_all()?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    let file_sync = file_sync_started.elapsed();
+    let directory_sync = if is_new {
+        let directory_sync_started = std::time::Instant::now();
+        File::open(parent)?.sync_all()?;
+        Some(directory_sync_started.elapsed())
+    } else {
+        None
+    };
+    Ok(ReceiptFsyncTiming {
+        file_sync,
+        directory_sync,
+    })
+}
+
+/// Durations of the fsync-class syscalls performed by `write_start_receipt`.
+/// `directory_sync` is `None` when the receipt path was reused and the
+/// parent-directory fsync was therefore skipped.
+#[derive(Debug, Clone, Copy)]
+pub struct ReceiptFsyncTiming {
+    pub file_sync: Duration,
+    pub directory_sync: Option<Duration>,
 }

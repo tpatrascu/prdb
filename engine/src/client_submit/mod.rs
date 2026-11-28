@@ -16,7 +16,9 @@ mod types;
 #[doc(hidden)]
 pub use response::fuzz_decode_bounded_response_json;
 pub(crate) use response::{ResponseValue, parse_bounded_json_value};
-pub use submission::{read_package, write_start_receipt};
+pub use submission::{
+    ReceiptFsyncTiming, read_package, write_start_receipt, write_start_receipt_timed,
+};
 pub use types::*;
 
 pub(super) const MAX_PACKAGE_ARCHIVE_BYTES: u64 = crate::supervisor::MAX_ARTIFACT_BYTES;

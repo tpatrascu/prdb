@@ -153,7 +153,11 @@ pub struct CommitRequest<'a> {
     pub invocation_id: [u8; 16],
     pub principal_id: [u8; 16],
     pub retention_deadline_us: i64,
-    pub rows: &'a [RowWrite],
+    /// `Cow::Owned` lets the hot single/multi-row INSERT commit path move
+    /// each row's payload into its `RowRecord` instead of cloning it;
+    /// callers that only hold a borrowed slice (DDL/backfill paths) use
+    /// `Cow::Borrowed` and pay the same clone-per-row cost as before.
+    pub rows: std::borrow::Cow<'a, [RowWrite]>,
     pub indexes: &'a [IndexWrite],
     pub foreign_keys: &'a [ForeignKeyCheck],
     pub catalog_guards: &'a [CatalogGuard],

@@ -676,7 +676,7 @@ pub(super) fn process_exit_after_durable_commit_preserves_reconcilable_outcome()
                 invocation_id: CHILD_INVOCATION_ID,
                 principal_id: PRINCIPAL_ID,
                 retention_deadline_us,
-                rows: &[],
+                rows: std::borrow::Cow::Borrowed(&[]),
                 indexes: &[],
                 foreign_keys: &[],
                 catalog_guards: &[],
@@ -740,11 +740,11 @@ pub(super) fn process_exit_after_atomic_row_index_commit_preserves_publication()
                 invocation_id: INVOCATION_ID,
                 principal_id: PRINCIPAL_ID,
                 retention_deadline_us,
-                rows: &[RowWrite {
+                rows: std::borrow::Cow::Borrowed(&[RowWrite {
                     key: row_key,
                     expected_version: None,
                     payload: Some(b"durable row".to_vec()),
-                }],
+                }]),
                 indexes: &[IndexWrite {
                     key: indexed_key,
                     row_key,

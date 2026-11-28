@@ -256,7 +256,7 @@ fn denied_gate_discards_staged_records_and_granted_gate_publishes_them()
         invocation_id,
         principal_id: [0x55; 16],
         retention_deadline_us: 10_000,
-        rows: std::slice::from_ref(&row_write),
+        rows: std::borrow::Cow::Borrowed(std::slice::from_ref(&row_write)),
         indexes: &[],
         foreign_keys: &[],
         catalog_guards: &[],
@@ -268,6 +268,7 @@ fn denied_gate_discards_staged_records_and_granted_gate_publishes_them()
         commit_storage_changes_with_gate(
             &database,
             request([0x66; 16]),
+            None,
             || {
                 gate_calls += 1;
                 false
@@ -289,7 +290,7 @@ fn denied_gate_discards_staged_records_and_granted_gate_publishes_them()
     }
 
     assert_eq!(
-        commit_storage_changes_with_gate(&database, request([0x77; 16]), || true, |_| {}),
+        commit_storage_changes_with_gate(&database, request([0x77; 16]), None, || true, |_| {}),
         Ok(1)
     );
     {

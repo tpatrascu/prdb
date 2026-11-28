@@ -1173,6 +1173,7 @@ where
         }
         match gateway.listener.accept() {
             Ok((client, peer)) => {
+                let _ = client.set_nodelay(true);
                 if !rate_limiter.admit(peer.ip()) {
                     continue;
                 }

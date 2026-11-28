@@ -289,3 +289,39 @@ fn response_decoder_accepts_canonical_invocation_ids_and_typed_fields() {
         Some([1; 16])
     );
 }
+
+#[test]
+fn receipt_write_reuses_path_and_skips_directory_fsync_on_reuse() {
+    let temp = std::env::temp_dir().join(format!(
+        "prdb-receipt-reuse-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    let receipt_path = temp.join("invocation.receipt");
+
+    let first = write_start_receipt_timed(&receipt_path, [1; 16]).unwrap();
+    assert!(
+        first.directory_sync.is_some(),
+        "first use must fsync the directory entry"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&receipt_path).unwrap(),
+        format!("PDBR1 {}\n", "01".repeat(16))
+    );
+
+    let second = write_start_receipt_timed(&receipt_path, [2; 16]).unwrap();
+    assert!(
+        second.directory_sync.is_none(),
+        "reusing an already-created path must skip the directory fsync"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&receipt_path).unwrap(),
+        format!("PDBR1 {}\n", "02".repeat(16))
+    );
+
+    std::fs::remove_dir_all(&temp).unwrap();
+}

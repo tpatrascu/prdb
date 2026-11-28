@@ -152,6 +152,78 @@ fn sql_text_prepare_requires_no_artifact_or_manifest_and_defaults_to_native_arti
 }
 
 #[test]
+fn inline_submit_requires_sql_text_and_exact_declared_lengths() {
+    let empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let sql_text_base = |parameter_bytes: usize, sql_data_bytes: usize| {
+        format!(
+            "{{\"submission_kind\":\"sql_text\",\"manifest_version\":0,\"manifest\":\"\",\"artifact_bytes\":\"0\",\"artifact_sha256\":\"{empty_sha256}\",\"parameter_bytes\":\"{parameter_bytes}\",\"parameter_sha256\":\"{empty_sha256}\",\"sql_data_bytes\":\"{sql_data_bytes}\",\"sql_data_sha256\":\"{empty_sha256}\",\"scope_version\":1,\"requested_scope\":\"AQ==\",\"deadline_ms\":\"1\""
+        )
+    };
+
+    // Valid inline submit: declared lengths match the inline payload
+    // lengths exactly, parameters stream declared 0 and omitted.
+    let valid = format!(
+        "{},\"inline_submit\":true,\"inline_sql_data\":\"{}\"}}",
+        sql_text_base(0, 3),
+        encode_base64(b"abc"),
+    );
+    let decoded = decode_client_prepare_for_protocol(valid.as_bytes(), 1).unwrap();
+    assert!(decoded.inline_submit);
+    assert_eq!(decoded.inline_parameters, Vec::<u8>::new());
+    assert_eq!(decoded.inline_sql_data, b"abc");
+
+    // Both streams inline and non-empty.
+    let both = format!(
+        "{},\"inline_submit\":true,\"inline_parameters\":\"{}\",\"inline_sql_data\":\"{}\"}}",
+        sql_text_base(2, 3),
+        encode_base64(b"xy"),
+        encode_base64(b"abc"),
+    );
+    let decoded = decode_client_prepare_for_protocol(both.as_bytes(), 1).unwrap();
+    assert!(decoded.inline_submit);
+    assert_eq!(decoded.inline_parameters, b"xy");
+    assert_eq!(decoded.inline_sql_data, b"abc");
+
+    // A non-SqlText (NativeArtifact) submission may never use inline_submit.
+    let native_artifact_base = r#"{"manifest_version":1,"manifest":"AQ==","artifact_bytes":"1","artifact_sha256":"0000000000000000000000000000000000000000000000000000000000000000","parameter_bytes":"0","parameter_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","sql_data_bytes":"0","sql_data_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","scope_version":1,"requested_scope":"AQ==","deadline_ms":"1","sdk_library_mode":"repository","inline_submit":true}"#;
+    assert_eq!(
+        decode_client_prepare_for_protocol(native_artifact_base.as_bytes(), 1),
+        Err(ClientControlError::InvalidPrepare)
+    );
+
+    // inline_parameters present without inline_submit is rejected outright.
+    let unflagged = format!(
+        "{},\"inline_parameters\":\"{}\"}}",
+        sql_text_base(2, 3),
+        encode_base64(b"xy"),
+    );
+    assert_eq!(
+        decode_client_prepare_for_protocol(unflagged.as_bytes(), 1),
+        Err(ClientControlError::InvalidPrepare)
+    );
+
+    // inline_sql_data whose decoded length disagrees with declared
+    // sql_data_bytes is rejected, even though it's valid base64.
+    let length_mismatch = format!(
+        "{},\"inline_submit\":true,\"inline_sql_data\":\"{}\"}}",
+        sql_text_base(0, 999),
+        encode_base64(b"abc"),
+    );
+    assert_eq!(
+        decode_client_prepare_for_protocol(length_mismatch.as_bytes(), 1),
+        Err(ClientControlError::InvalidPrepare)
+    );
+
+    // inline_submit:true with a declared nonzero parameter stream but no
+    // inline_parameters field at all is rejected (0 != declared length).
+    let missing_inline_field = format!("{},\"inline_submit\":true}}", sql_text_base(2, 0));
+    assert_eq!(
+        decode_client_prepare_for_protocol(missing_inline_field.as_bytes(), 1),
+        Err(ClientControlError::InvalidPrepare)
+    );
+}
+
+#[test]
 fn start_must_echo_sealed_v2_package_binding() {
     let start = br#"{"invocation_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","transaction_id":"11111111111111111111111111111111","package_id":"22222222222222222222222222222222"}"#;
     let decoded = decode_client_start_for_protocol(start, 2).unwrap();

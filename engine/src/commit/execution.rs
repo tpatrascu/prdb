@@ -28,7 +28,7 @@ pub fn commit_rows(
             invocation_id,
             principal_id,
             retention_deadline_us,
-            rows: writes,
+            rows: std::borrow::Cow::Borrowed(writes),
             indexes: &[],
             foreign_keys: &[],
             catalog_guards: &[],
@@ -57,7 +57,7 @@ pub fn commit_rows_and_indexes(
             invocation_id,
             principal_id,
             retention_deadline_us,
-            rows: writes,
+            rows: std::borrow::Cow::Borrowed(writes),
             indexes: index_writes,
             foreign_keys: &[],
             catalog_guards: &[],
@@ -75,20 +75,27 @@ pub fn commit_storage_changes(
     database: &Database,
     request: CommitRequest<'_>,
 ) -> Result<u64, CommitError> {
-    commit_storage_changes_with_gate(database, request, || true, |_| {})
+    commit_storage_changes_with_gate(database, request, None, || true, |_| {})
 }
 
 /// Publish storage changes only if `before_durable_commit` grants the
 /// irreversible commit transition. The callback runs after all validations
 /// and writes have been staged, immediately before redb commits them.
+///
+/// `interactive_marker_removal`, when present, deletes one extra
+/// `ENGINE_META` key as part of this same durable commit instead of
+/// requiring the caller to run a second write transaction afterward — used
+/// to fold an interactive transaction's crash-recovery marker delete into
+/// its data commit so it costs no extra fsyncs.
 pub(crate) fn commit_storage_changes_with_gate(
     database: &Database,
     request: CommitRequest<'_>,
+    interactive_marker_removal: Option<&[u8]>,
     before_durable_commit: impl FnOnce() -> bool,
     on_write_acquisition: impl FnOnce(Duration),
 ) -> Result<u64, CommitError> {
     let expected_rows =
-        match build_constraint_validation_rows(database, request.catalog, request.rows) {
+        match build_constraint_validation_rows(database, request.catalog, request.rows.as_ref()) {
             Ok(rows) => rows,
             Err(error) => {
                 if matches!(error, CommitError::Storage(_)) {
@@ -110,6 +117,7 @@ pub(crate) fn commit_storage_changes_with_gate(
             database,
             request,
             None,
+            interactive_marker_removal,
             false,
             false,
             false,
@@ -124,6 +132,7 @@ pub(crate) fn commit_storage_changes_with_gate(
         database,
         request,
         Some(&plan),
+        interactive_marker_removal,
         false,
         false,
         false,
@@ -143,6 +152,7 @@ pub(super) fn commit_storage_changes_with_index_ddl(
         database,
         request,
         Some(backfill),
+        None,
         require_usable_admin_credential,
         check_table_name_uniqueness,
         check_column_name_uniqueness,
@@ -154,6 +164,7 @@ pub(super) fn commit_storage_changes_inner_with_admin_credential_check(
     database: &Database,
     request: CommitRequest<'_>,
     index_ddl_plan: Option<&IndexDdlPlan>,
+    interactive_marker_removal: Option<&[u8]>,
     require_usable_admin_credential: bool,
     check_table_name_uniqueness: bool,
     check_column_name_uniqueness: bool,
@@ -163,6 +174,7 @@ pub(super) fn commit_storage_changes_inner_with_admin_credential_check(
         database,
         request,
         index_ddl_plan,
+        interactive_marker_removal,
         require_usable_admin_credential,
         check_table_name_uniqueness,
         check_column_name_uniqueness,
@@ -178,6 +190,7 @@ pub(super) fn commit_storage_changes_inner_unchecked(
     database: &Database,
     request: CommitRequest<'_>,
     index_ddl_plan: Option<&IndexDdlPlan>,
+    interactive_marker_removal: Option<&[u8]>,
     require_usable_admin_credential: bool,
     check_table_name_uniqueness: bool,
     check_column_name_uniqueness: bool,
@@ -195,8 +208,9 @@ pub(super) fn commit_storage_changes_inner_unchecked(
         catalog: catalog_writes,
         audit: audit_events,
     } = request;
-    let mut unique = HashSet::with_capacity(writes.len());
-    for write in writes {
+    let writes_slice: &[RowWrite] = writes.as_ref();
+    let mut unique = HashSet::with_capacity(writes_slice.len());
+    for write in writes_slice {
         if write.key[..16] == [0; 16] {
             return Err(CommitError::InvalidWrite);
         }
@@ -207,11 +221,17 @@ pub(super) fn commit_storage_changes_inner_unchecked(
             return Err(CommitError::InvalidWrite);
         }
     }
-    let rows_by_key: std::collections::HashMap<_, _> =
-        writes.iter().map(|write| (write.key, write)).collect();
+    // Only presence and "is this a delete" are needed after this point, so
+    // this map holds a flag rather than a borrow into `writes` -- keeping no
+    // live reference into `writes` lets the final write loop below move
+    // each row's payload out of `writes` instead of cloning it.
+    let rows_by_key: std::collections::HashMap<[u8; 32], bool> = writes_slice
+        .iter()
+        .map(|write| (write.key, write.payload.is_some()))
+        .collect();
     let mut unique_indexes = HashSet::with_capacity(index_writes.len());
     for index_write in index_writes {
-        let row_write = rows_by_key.get(&index_write.row_key);
+        let row_write_has_payload = rows_by_key.get(&index_write.row_key).copied();
         let is_index_ddl_write = index_ddl_plan.is_some_and(|plan| {
             let index_id: Option<[u8; 16]> =
                 index_write.key.get(..16).and_then(|id| id.try_into().ok());
@@ -234,9 +254,9 @@ pub(super) fn commit_storage_changes_inner_unchecked(
         if index_write.key.len() < 33
             || index_write.key.len() > crate::index_key::MAX_INDEX_KEY_BYTES
             || index_write.key[index_write.key.len() - 16..] != index_write.row_key[16..]
-            || (row_write.is_none() && !is_index_ddl_write)
+            || (row_write_has_payload.is_none() && !is_index_ddl_write)
             || !unique_indexes.insert(index_write.key.as_slice())
-            || (index_write.present && row_write.is_some_and(|write| write.payload.is_none()))
+            || (index_write.present && row_write_has_payload.is_some_and(|has_payload| !has_payload))
             || (!index_write.present && index_write.expected_version.is_none())
         {
             return Err(CommitError::InvalidIndex);
@@ -362,7 +382,7 @@ pub(super) fn commit_storage_changes_inner_unchecked(
     let mut conflict = false;
     {
         let table = transaction.open_table(ROWS).map_err(storage_error)?;
-        for write in writes {
+        for write in writes_slice {
             let current = table
                 .get(&write.key[..])
                 .map_err(storage_error)?
@@ -494,7 +514,7 @@ pub(super) fn commit_storage_changes_inner_unchecked(
                     candidate_row_key[16..].copy_from_slice(&row_id);
                     if rows_by_key
                         .get(&candidate_row_key)
-                        .is_some_and(|write| write.payload.is_none())
+                        .is_some_and(|has_payload| !has_payload)
                     {
                         continue;
                     }
@@ -556,7 +576,7 @@ pub(super) fn commit_storage_changes_inner_unchecked(
         }
         return Err(error);
     }
-    match validate_foreign_key_constraints(&transaction, writes, foreign_keys, false) {
+    match validate_foreign_key_constraints(&transaction, writes_slice, foreign_keys, false) {
         Ok(()) => {}
         Err(
             error @ (CommitError::InvalidCatalog
@@ -570,7 +590,7 @@ pub(super) fn commit_storage_changes_inner_unchecked(
         }
         Err(error) => return Err(error),
     }
-    match validate_generated_identity_collisions(&transaction, writes, catalog_writes) {
+    match validate_generated_identity_collisions(&transaction, writes_slice, catalog_writes) {
         Ok(()) => {}
         Err(
             error @ (CommitError::InvalidCatalog
@@ -725,7 +745,12 @@ pub(super) fn commit_storage_changes_inner_unchecked(
         }
         Err(error) => return Err(error),
     }
-    match validate_index_definition_changes(&transaction, catalog_writes, writes, index_ddl_plan) {
+    match validate_index_definition_changes(
+        &transaction,
+        catalog_writes,
+        writes_slice,
+        index_ddl_plan,
+    ) {
         Ok(()) => {}
         Err(error @ (CommitError::InvalidCatalog | CommitError::InvalidRow)) => {
             transaction.abort().map_err(storage_error)?;
@@ -747,7 +772,7 @@ pub(super) fn commit_storage_changes_inner_unchecked(
         }
         Err(error) => return Err(error),
     };
-    match validate_foreign_key_constraints(&transaction, writes, &new_foreign_keys, true) {
+    match validate_foreign_key_constraints(&transaction, writes_slice, &new_foreign_keys, true) {
         Ok(()) => {}
         Err(
             error @ (CommitError::InvalidCatalog
@@ -779,7 +804,7 @@ pub(super) fn commit_storage_changes_inner_unchecked(
     }
     let retained_index_mutations = retained_index_mutations(
         &transaction,
-        writes,
+        writes_slice,
         index_writes,
         &current_index_definitions,
         &final_index_definitions,
@@ -820,21 +845,50 @@ pub(super) fn commit_storage_changes_inner_unchecked(
 
     {
         let mut table = transaction.open_table(ROWS).map_err(storage_error)?;
-        for write in writes {
-            match &write.payload {
-                Some(payload) => {
-                    let record = RowRecord {
-                        row_version: next_sequence,
-                        payload: payload.clone(),
+        // `Cow::Owned` (the hot single/multi-row INSERT commit path, see
+        // `transaction::mod::commit_inner`) lets each row's payload move
+        // into `RowRecord` instead of being cloned; `Cow::Borrowed` callers
+        // (DDL/backfill paths that only hold a borrowed slice) keep paying
+        // the clone, exactly as before.
+        match writes {
+            std::borrow::Cow::Owned(owned_writes) => {
+                for write in owned_writes {
+                    match write.payload {
+                        Some(payload) => {
+                            let record = RowRecord {
+                                row_version: next_sequence,
+                                payload,
+                            }
+                            .encode()
+                            .map_err(|_| CommitError::InvalidWrite)?;
+                            table
+                                .insert(&write.key[..], &record[..])
+                                .map_err(storage_error)?;
+                        }
+                        None => {
+                            table.remove(&write.key[..]).map_err(storage_error)?;
+                        }
                     }
-                    .encode()
-                    .map_err(|_| CommitError::InvalidWrite)?;
-                    table
-                        .insert(&write.key[..], &record[..])
-                        .map_err(storage_error)?;
                 }
-                None => {
-                    table.remove(&write.key[..]).map_err(storage_error)?;
+            }
+            std::borrow::Cow::Borrowed(borrowed_writes) => {
+                for write in borrowed_writes {
+                    match &write.payload {
+                        Some(payload) => {
+                            let record = RowRecord {
+                                row_version: next_sequence,
+                                payload: payload.clone(),
+                            }
+                            .encode()
+                            .map_err(|_| CommitError::InvalidWrite)?;
+                            table
+                                .insert(&write.key[..], &record[..])
+                                .map_err(storage_error)?;
+                        }
+                        None => {
+                            table.remove(&write.key[..]).map_err(storage_error)?;
+                        }
+                    }
                 }
             }
         }
@@ -889,7 +943,7 @@ pub(super) fn commit_storage_changes_inner_unchecked(
             }
         }
     }
-    {
+    if !catalog_writes.is_empty() {
         let mut table = transaction.open_table(CATALOG).map_err(storage_error)?;
         let mut principal_names = transaction
             .open_table(crate::schema::PRINCIPAL_NAMES)
@@ -1507,6 +1561,9 @@ pub(super) fn commit_storage_changes_inner_unchecked(
         table
             .insert(&b"format"[..], &encoded_metadata[..])
             .map_err(storage_error)?;
+        if let Some(marker_key) = interactive_marker_removal {
+            table.remove(marker_key).map_err(storage_error)?;
+        }
     }
     {
         let mut table = transaction.open_table(OUTCOMES).map_err(storage_error)?;

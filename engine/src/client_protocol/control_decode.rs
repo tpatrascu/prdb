@@ -150,6 +150,34 @@ pub fn decode_client_prepare_for_protocol(
     {
         return Err(ClientControlError::InvalidPrepare);
     }
+    let inline_submit = fields
+        .remove("inline_submit")
+        .map(|value| match value {
+            JsonScalar::Boolean(flag) => Ok(flag),
+            JsonScalar::String(_) | JsonScalar::Number(_) => {
+                Err(ClientControlError::InvalidPrepare)
+            }
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let inline_parameters = fields
+        .contains_key("inline_parameters")
+        .then(|| take_string(&mut fields, "inline_parameters"))
+        .transpose()?
+        .map(|text| decode_base64_bytes(&text).ok_or(ClientControlError::InvalidPrepare))
+        .transpose()?;
+    let inline_sql_data = fields
+        .contains_key("inline_sql_data")
+        .then(|| take_string(&mut fields, "inline_sql_data"))
+        .transpose()?
+        .map(|text| decode_base64_bytes(&text).ok_or(ClientControlError::InvalidPrepare))
+        .transpose()?;
+    if !inline_submit && (inline_parameters.is_some() || inline_sql_data.is_some()) {
+        return Err(ClientControlError::InvalidPrepare);
+    }
+    if inline_submit && !is_sql_text {
+        return Err(ClientControlError::InvalidPrepare);
+    }
     reject_unknown_scalars(fields)?;
     const EMPTY_SHA256: [u8; 32] = [
         0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9,
@@ -190,6 +218,14 @@ pub fn decode_client_prepare_for_protocol(
     let requested_scope = decode_base64_bytes(&scope_text)
         .filter(|bytes| !bytes.is_empty() && bytes.len() <= crate::supervisor::MAX_SCOPE_BYTES)
         .ok_or(ClientControlError::InvalidPrepare)?;
+    let inline_parameters = inline_parameters.unwrap_or_default();
+    let inline_sql_data = inline_sql_data.unwrap_or_default();
+    if inline_submit
+        && (inline_parameters.len() as u64 != parameter_bytes
+            || inline_sql_data.len() as u64 != sql_data_bytes)
+    {
+        return Err(ClientControlError::InvalidPrepare);
+    }
     Ok(ClientPrepare {
         submission_kind,
         manifest_version,
@@ -204,6 +240,9 @@ pub fn decode_client_prepare_for_protocol(
         scope_version,
         requested_scope,
         deadline_ms,
+        inline_submit,
+        inline_parameters,
+        inline_sql_data,
         transaction_id,
         package_id,
     })

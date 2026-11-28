@@ -268,6 +268,7 @@ pub struct InvocationTransaction<'db> {
     pub(super) aborted: bool,
     pub(super) cancellation_triggered: bool,
     pub(super) outcome_recorded: bool,
+    pub(super) interactive_marker_removal: Option<Vec<u8>>,
     pub(super) active_scan: Option<ActiveRowScan>,
     pub(super) max_scan_work: usize,
     pub(super) scanned_work: usize,

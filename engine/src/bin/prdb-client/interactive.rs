@@ -33,6 +33,24 @@ pub(super) struct InteractiveExecutionSettings {
     pub(super) repository_profile: bool,
 }
 
+/// An authenticated connection held open across consecutive autocommit
+/// statements in one session, keyed by which principal it's authenticated
+/// as. Only autocommit `Query`/`RunAs` statements reuse this -- it amortizes
+/// the TCP connect + HELLO + AUTH round trips (the dominant cost for a
+/// single small INSERT) across a sequence of statements issued by the same
+/// user, instead of paying that setup cost on every statement. BEGIN/COMMIT/
+/// ROLLBACK keep reconnecting each time: those are infrequent control
+/// statements with their own uncertain-outcome reconciliation semantics, and
+/// are not worth the added complexity/risk of connection reuse. Never reused
+/// across a credential change (e.g. a RunAs statement for a different
+/// principal) -- the wire protocol authenticates the whole connection to one
+/// principal, so reusing it for a different principal's statement would
+/// authorize that statement under the wrong identity.
+pub(super) struct PersistentAutocommitConnection {
+    token_id: [u8; 16],
+    client: SubmissionClient,
+}
+
 pub(super) fn interactive_sql(
     address: SocketAddr,
     options: InteractiveClientOptions,
@@ -79,6 +97,7 @@ pub(super) fn interactive_sql(
     let mut explicit_transaction = None;
     let mut abort_only = false;
     let mut selection_lock = None;
+    let mut persistent_connection: Option<PersistentAutocommitConnection> = None;
     let result = {
         let mut dispatch = |statement: &InteractiveStatement<'_>,
                             ordinal: usize|
@@ -278,6 +297,7 @@ pub(super) fn interactive_sql(
                         &mut parameters,
                         deadline_ms,
                         repository_profile,
+                        &mut persistent_connection,
                     )?;
                 }
                 InteractiveStatement::RunAs { username, sql, .. } => {
@@ -296,6 +316,7 @@ pub(super) fn interactive_sql(
                         &mut parameters,
                         deadline_ms,
                         repository_profile,
+                        &mut persistent_connection,
                     )?;
                 }
             }
@@ -383,6 +404,7 @@ pub(super) fn execute_interactive_package(
     parameters: &mut [u8],
     deadline_ms: u64,
     repository_profile: bool,
+    persistent: &mut Option<PersistentAutocommitConnection>,
 ) -> Result<(), String> {
     if *abort_only {
         return Err("transaction is abort-only; issue ROLLBACK".to_owned());
@@ -499,6 +521,7 @@ pub(super) fn execute_interactive_package(
                 deadline_ms,
                 repository_profile,
             },
+            persistent,
         )
     }
 }
@@ -554,6 +577,7 @@ pub(super) fn stream_autocommit_interactive_package(
     parameters: &mut [u8],
     sql_data: &[u8],
     settings: InteractiveExecutionSettings,
+    persistent: &mut Option<PersistentAutocommitConnection>,
 ) -> Result<(), String> {
     let InteractiveExecutionSettings {
         deadline_ms,
@@ -563,30 +587,66 @@ pub(super) fn stream_autocommit_interactive_package(
         let token_id = credentials.token_id;
         let mut reconciliation_secret = Zeroizing::new(credentials.token_secret);
         let io_timeout = Duration::from_millis(deadline_ms.max(10_000));
-        let mut client = connect_interactive_client_with_timeout(
-            address,
-            token_id,
-            &mut credentials.token_secret,
-            repository_profile,
-            io_timeout,
-        )
-        .map_err(|error| error.to_string())?;
-        let invocation_id = client
-            .upload_sql_text_and_seal(requested_scope, parameters, sql_data, deadline_ms)
+
+        // Reuse the held connection only if it's authenticated as the same
+        // principal this call needs; a credential change (e.g. RunAs for a
+        // different user) must never reuse another principal's connection.
+        let reused = match persistent.take() {
+            Some(held) if held.token_id == token_id => Some(held.client),
+            Some(_) => None,
+            None => None,
+        };
+        let was_reused = reused.is_some();
+        let mut client = match reused {
+            Some(client) => client,
+            None => connect_interactive_client_with_timeout(
+                address,
+                token_id,
+                &mut credentials.token_secret,
+                repository_profile,
+                io_timeout,
+            )
+            .map_err(|error| error.to_string())?,
+        };
+        let mut upload = client.upload_sql_text_and_seal(requested_scope, parameters, sql_data, deadline_ms);
+        if was_reused && matches!(upload, Err(prdb_engine::client_submit::ClientSubmitError::Io(_))) {
+            // The held connection went stale (e.g. an idle-timeout close
+            // between statements); drop it and retry once on a fresh one.
+            client = connect_interactive_client_with_timeout(
+                address,
+                token_id,
+                &mut credentials.token_secret,
+                repository_profile,
+                io_timeout,
+            )
             .map_err(|error| error.to_string())?;
+            upload = client.upload_sql_text_and_seal(requested_scope, parameters, sql_data, deadline_ms);
+        }
+        let invocation_id = upload.map_err(|error| error.to_string())?;
         match client.start(invocation_id, receipt) {
             Ok(mut started) => {
                 eprintln!("results are provisional until this package commits");
-                match stream_interactive_events(&mut started)? {
-                    InteractivePackageTerminal::Completed { result_lost: false } => Ok(()),
-                    InteractivePackageTerminal::Completed { result_lost: true } => Err(format!(
-                        "invocation {} completed but its result was lost",
-                        lower_hex(&invocation_id)
-                    )),
-                    InteractivePackageTerminal::Failed => Err(format!(
-                        "invocation {} did not commit",
-                        lower_hex(&invocation_id)
-                    )),
+                let outcome = stream_interactive_events(&mut started);
+                drop(started);
+                match outcome? {
+                    InteractivePackageTerminal::Completed { result_lost: false } => {
+                        *persistent = Some(PersistentAutocommitConnection { token_id, client });
+                        Ok(())
+                    }
+                    InteractivePackageTerminal::Completed { result_lost: true } => {
+                        *persistent = Some(PersistentAutocommitConnection { token_id, client });
+                        Err(format!(
+                            "invocation {} completed but its result was lost",
+                            lower_hex(&invocation_id)
+                        ))
+                    }
+                    InteractivePackageTerminal::Failed => {
+                        *persistent = Some(PersistentAutocommitConnection { token_id, client });
+                        Err(format!(
+                            "invocation {} did not commit",
+                            lower_hex(&invocation_id)
+                        ))
+                    }
                     InteractivePackageTerminal::Unknown => Err(format!(
                         "invocation {} outcome is unknown",
                         lower_hex(&invocation_id)

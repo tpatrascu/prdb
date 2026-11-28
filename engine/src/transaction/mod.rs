@@ -100,6 +100,14 @@ impl<'db> InvocationTransaction<'db> {
         self.principal_id = principal_id.unwrap_or(self.controller_principal_id);
     }
 
+    /// Fold the removal of an interactive-transaction crash-recovery marker
+    /// into this transaction's own durable commit, so the marker delete rides
+    /// the same redb write transaction (and fsyncs) as the data commit rather
+    /// than requiring a second, separate durable commit afterward.
+    pub(crate) fn set_interactive_marker_removal(&mut self, key: Vec<u8>) {
+        self.interactive_marker_removal = Some(key);
+    }
+
     pub(super) fn scope_from_grants(&self, grants: &[Grant]) -> HashSet<(Operation, AccessTarget)> {
         grants
             .iter()
@@ -231,6 +239,7 @@ impl<'db> InvocationTransaction<'db> {
             aborted: false,
             cancellation_triggered: false,
             outcome_recorded: false,
+            interactive_marker_removal: None,
             active_scan: None,
             active_relation_scan: None,
             active_schema_scan: None,
@@ -559,13 +568,14 @@ impl<'db> InvocationTransaction<'db> {
                     invocation_id: self.invocation_id,
                     principal_id: self.principal_id,
                     retention_deadline_us: self.retention_deadline_us,
-                    rows: &writes,
+                    rows: std::borrow::Cow::Owned(writes),
                     indexes: &index_writes,
                     foreign_keys: &foreign_keys,
                     catalog_guards: &catalog_guards,
                     catalog: &[],
                     audit: &[],
                 },
+                self.interactive_marker_removal.as_deref(),
                 || {
                     let started = self.coordination.mark_committing();
                     if started {

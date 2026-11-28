@@ -377,6 +377,7 @@ impl<'db> StorageManager<'db> {
             let _ = transaction.abort();
             return Err(TransactionError::Storage(error).into());
         }
+        transaction.set_interactive_marker_removal(interactive_recovery_key(transaction_id));
         let now = Instant::now();
         let entry = Arc::new(Mutex::new(InteractiveTransactionEntry {
             transaction_id,
@@ -1010,11 +1011,6 @@ impl<'db> StorageManager<'db> {
                     _ => InteractiveTransactionState::Committing,
                 };
             }
-        }
-        if outcome.is_ok() {
-            remove_interactive_transaction_marker(self.database, transaction_id).map_err(
-                |error| InteractiveTransactionError::Transaction(TransactionError::Storage(error)),
-            )?;
         }
         outcome.map_err(InteractiveTransactionError::Transaction)
     }

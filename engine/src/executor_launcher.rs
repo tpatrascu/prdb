@@ -18,7 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const COOPERATIVE_CANCELLATION_GRACE: Duration = Duration::from_millis(500);
 
@@ -700,6 +700,25 @@ pub fn start_and_launch_executor<T, E>(
     )
 }
 
+/// Whether `PRDB_LOG_LAUNCH_LATENCY` is set, checked once per process. When
+/// set, `start_and_launch_executor_selected` logs one line per invocation to
+/// stderr with how long launch took and whether it hit the prewarmed pool,
+/// for ad hoc latency investigation -- this is diagnostic-only and not wired
+/// into the admin metrics/wire protocol.
+fn launch_latency_logging_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PRDB_LOG_LAUNCH_LATENCY").is_some())
+}
+
+fn log_launch_latency(kind: &str, elapsed: Duration) {
+    if launch_latency_logging_enabled() {
+        eprintln!(
+            "prdb-executor-launch kind={kind} elapsed_us={}",
+            elapsed.as_micros()
+        );
+    }
+}
+
 /// Variant that selects cgroup limits from immutable sealed submission
 /// metadata before creating the worker cgroup.
 pub fn start_and_launch_executor_selected<T, E>(
@@ -713,11 +732,12 @@ pub fn start_and_launch_executor_selected<T, E>(
     config: &ExecutorLaunchConfig,
     admit: impl FnOnce(&SealedSubmission) -> Result<T, E>,
 ) -> Result<(T, RunningExecutor), crate::supervisor::StartError<ExecutorStartError<E>>> {
+    let launch_started = Instant::now();
     let cgroup_parent = cgroup_parent.as_ref();
     if should_use_prewarmed_pool(config) {
         let pool_key = PrewarmedPoolKey::new(cgroup_parent, config);
         if let Some(worker) = pop_prewarmed_worker(&pool_key, config) {
-            return launch_on_prewarmed_worker(
+            let result = launch_on_prewarmed_worker(
                 staging,
                 owner,
                 invocation_id,
@@ -726,11 +746,13 @@ pub fn start_and_launch_executor_selected<T, E>(
                 admit,
                 worker,
             );
+            log_launch_latency("warm", launch_started.elapsed());
+            return result;
         }
         trigger_pool_replenish(&pool_key, config);
     }
 
-    staging.start_with_worker_cgroup_selected(
+    let result = staging.start_with_worker_cgroup_selected(
         owner,
         invocation_id,
         cgroup_parent,
@@ -768,7 +790,9 @@ pub fn start_and_launch_executor_selected<T, E>(
             let worker = prepared.spawn().map_err(ExecutorStartError::Launch)?;
             Ok((admitted, worker))
         },
-    )
+    );
+    log_launch_latency("cold", launch_started.elapsed());
+    result
 }
 
 fn create_spill_session(
@@ -1161,15 +1185,32 @@ impl PrivateArtifactDirectory {
         }
         if let Some(pin) = sdk_library_pin {
             let staged_library_path = self.path.join(pin.soname());
-            let mut source = File::open(pin.library_path())?;
-            let mut staged_library = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o500)
-                .open(&staged_library_path)?;
-            io::copy(&mut source, &mut staged_library)?;
-            staged_library.sync_all()?;
-            fs::set_permissions(&staged_library_path, fs::Permissions::from_mode(0o500))?;
+            // The pinned library is already durable on disk and staged
+            // read-only (0o444, enforced by `sdk_registry`'s
+            // `validate_immutable_permissions`), so a hardlink needs no
+            // fsync of its own: nothing here needs to survive a crash that
+            // the whole invocation wouldn't also need to survive. Do NOT
+            // `set_permissions` on the linked path afterward -- it shares
+            // the source's inode, so chmod-ing it would mutate the shared
+            // pinned library's mode for every other concurrent invocation
+            // and prewarmed-pool worker reading the same file.
+            match fs::hard_link(pin.library_path(), &staged_library_path) {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                    // Scratch directory lives on a different filesystem
+                    // than the pinned library; fall back to a real copy.
+                    let mut source = File::open(pin.library_path())?;
+                    let mut staged_library = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o500)
+                        .open(&staged_library_path)?;
+                    io::copy(&mut source, &mut staged_library)?;
+                    staged_library.sync_all()?;
+                    fs::set_permissions(&staged_library_path, fs::Permissions::from_mode(0o500))?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -1256,7 +1297,7 @@ fn configured_prewarm_pool_size() -> usize {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(4)
-            .min(16)
+            .min(64)
     })
 }
 
@@ -1674,6 +1715,32 @@ mod tests {
     use std::io::{self, Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+
+    fn build_test_sdk_release(root: &Path) -> PathBuf {
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let build_dir = root.join("sdk");
+        let output = std::process::Command::new("make")
+            .current_dir(workspace)
+            .args([
+                "-f",
+                "engine/sdk/Makefile",
+                &format!("BUILD_DIR={}", build_dir.display()),
+                "SDK_RUNTIME_PROFILE=test-runtime",
+                "sdk-shared-release",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        build_dir.join("releases/linux-x86_64/x86_64-v1/test-runtime/sdk-1-abis1")
+    }
 
     #[test]
     fn profile_budgets_are_clamped_by_host_launch_ceilings() {
@@ -1749,6 +1816,85 @@ mod tests {
         drop(directory);
         assert!(!staged_path.exists());
         std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn sdk_library_is_staged_as_a_hardlink_without_mutating_the_shared_source() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "prdb-launch-sdk-hardlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+
+        let release = build_test_sdk_release(&root);
+        let metadata = std::fs::read(release.join("sdk-release.json")).unwrap();
+        let library = std::fs::read(release.join("libprdb_sql.so.1")).unwrap();
+        let allowed = std::collections::HashSet::from(["libc.so.6".to_owned()]);
+        let repository = crate::sdk_registry::SdkLibraryRepository::open(
+            &root.join("sdk-libraries"),
+            "linux-x86_64".to_owned(),
+            "x86_64-v1".to_owned(),
+            "test-runtime".to_owned(),
+            allowed.clone(),
+            128 * 1024 * 1024,
+            None,
+        )
+        .unwrap();
+        repository.install(&metadata, &library, &allowed).unwrap();
+        let manifest = crate::submission_manifest::ArtifactManifestV1 {
+            native_abi_version: 1,
+            sdk_release: 1,
+            cpu_baseline: "x86_64-v1".to_owned(),
+            runtime_profile: "test-runtime".to_owned(),
+            compiler_identity: "executor launcher hardlink test".to_owned(),
+            descriptor_symbol: "prdb_query_descriptor_v1".to_owned(),
+            entry_point_symbol: "prdb_query_main_v1".to_owned(),
+            dependencies: vec!["libc.so.6".to_owned(), "libprdb_sql.so.1".to_owned()],
+        };
+        let pin = repository.resolve(&manifest).unwrap();
+        let source_path = pin.library_path().to_path_buf();
+        let source_ino_before = std::fs::metadata(&source_path).unwrap().ino();
+        let source_mode_before = std::fs::metadata(&source_path).unwrap().permissions().mode() & 0o777;
+
+        let scratch = root.join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let directory = PrivateArtifactDirectory::create(
+            &scratch,
+            [9; 16],
+            crate::supervisor::SubmissionKind::SqlText,
+            b"",
+            Some(&pin),
+        )
+        .unwrap();
+        let staged_path = directory.sql_library_path().unwrap();
+        let staged_metadata = std::fs::metadata(&staged_path).unwrap();
+        assert_eq!(
+            staged_metadata.ino(),
+            source_ino_before,
+            "staged library must be a hardlink to the same inode as the pinned source"
+        );
+        assert_eq!(std::fs::read(&staged_path).unwrap(), library);
+
+        let staged_dir = directory.path.clone();
+        drop(directory);
+        assert!(!staged_dir.exists(), "dropping the invocation directory must remove only its own hardlink");
+        assert!(
+            source_path.exists(),
+            "the shared pinned source must survive the invocation's directory being removed"
+        );
+        let source_metadata_after = std::fs::metadata(&source_path).unwrap();
+        assert_eq!(
+            source_metadata_after.permissions().mode() & 0o777,
+            source_mode_before,
+            "staging a hardlink must never change the shared source's permissions"
+        );
+
+        drop(pin);
+        repository.remove_release(1).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

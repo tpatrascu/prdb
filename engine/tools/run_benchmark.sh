@@ -37,8 +37,10 @@ rm -rf "$RUN_DIR/data"
 
 SUP_PID=""
 GW_PID=""
+SUP_UNIT="prdb-bench-sup-$$.service"
 cleanup() {
     if [ -n "$GW_PID" ]; then kill "$GW_PID" 2>/dev/null || true; fi
+    systemctl --user stop "$SUP_UNIT" 2>/dev/null || true
     if [ -n "$SUP_PID" ]; then kill "$SUP_PID" 2>/dev/null || true; fi
     rm -f "$SERVICE_SOCK"
 }
@@ -51,8 +53,9 @@ done < <(ldd "$BIN_DIR/prdb-executor" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) 
 
 echo "Starting prdb-supervisor under delegated cgroup..."
 systemd-run --user --pipe --collect \
-    --unit="prdb-bench-sup-$$.service" --slice=prdb-tests.slice \
+    --unit="$SUP_UNIT" --slice=prdb-tests.slice \
     --property='Delegate=cpu memory pids' --property="WorkingDirectory=$REPO_ROOT" \
+    --property='LimitNOFILE=524288' \
     "$REPO_ROOT/engine/tools/with_delegated_cgroup.sh" \
     sh -c 'exec "$1" "${@:2}" --cgroup-parent "$PRDB_TEST_CGROUP_PARENT"' _ \
     "$BIN_DIR/prdb-supervisor" \
@@ -75,21 +78,22 @@ systemd-run --user --pipe --collect \
         --allowed-dependency libprdb_sql.so.1 \
         --sdk-repository-dir "$RUN_DIR/sdk-repo" \
         --sdk-repository-max-bytes 1073741824 \
+        --default-sdk-release 1 \
         "${RUNTIME_ARGS[@]}" \
         --retention-seconds 3600 \
         --max-rows 1000000 \
         --max-bytes 268435456 \
         --max-total-result-bytes 2147483648 \
         --max-invocation-scan-work 5000000000 \
-        --max-principal-reservations 64 \
-        --max-pending-submissions 128 \
-        --max-active-invocations 32 \
-        --max-active-per-principal 32 \
-        --max-storage-active-snapshots 32 \
+        --max-principal-reservations 256 \
+        --max-pending-submissions 256 \
+        --max-active-invocations 128 \
+        --max-active-per-principal 128 \
+        --max-storage-active-snapshots 128 \
         --cpu-quota-us 800000 \
         --cpu-period-us 100000 \
         --memory-max-bytes 8589934592 \
-        --max-processes 64 &
+        --max-processes 256 &
 SUP_PID=$!
 
 for _ in $(seq 1 30); do
@@ -103,6 +107,7 @@ echo "Starting prdb-gateway on $GW_ADDR..."
     --service-socket "$SERVICE_SOCK" \
     --service-uid "$(id -u)" \
     --connections-per-ip 10000 \
+    --auth-failures-per-ip 256 \
     --workers 64 \
     --queue-capacity 256 \
     --idle-timeout-ms 600000 \
@@ -115,7 +120,5 @@ echo "Running prdb-bench..."
     --address "$GW_ADDR" \
     --admin-credentials "$ADMIN_CREDS" \
     --prdb-client "$BIN_DIR/prdb-client" \
-    --sdk-library "$PROFILE_DIR/sdk/releases/linux-x86_64/x86_64-v1/nixos-x86_64-glibc-2.42/sdk-1-abis1/libprdb_sql.so.1" \
-    --include-dir "$PROFILE_DIR/sdk/include" \
     --run-dir "$RUN_DIR" \
     "$@"

@@ -5,7 +5,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,12 @@ enum WorkloadMode {
     Mixed,
     Tpcc,
     Tpch,
+    /// Isolated single-thread INSERT latency microbenchmark: one OLTP
+    /// thread repeatedly inserts `micro_insert_batch_rows` fresh rows into
+    /// `h_orders` per statement, with no other query types or OLAP traffic
+    /// diluting the percentiles. Exists to measure single/multi-row INSERT
+    /// latency in isolation rather than as part of the mixed workload.
+    MicroInsert,
 }
 
 struct Config {
@@ -29,7 +35,9 @@ struct Config {
     warmup_secs: u64,
     workload: WorkloadMode,
     insert_batch_size: usize,
+    load_threads: usize,
     keep_data: bool,
+    micro_insert_batch_rows: usize,
 }
 
 impl Default for Config {
@@ -48,7 +56,9 @@ impl Default for Config {
             warmup_secs: 5,
             workload: WorkloadMode::Mixed,
             insert_batch_size: 1000,
+            load_threads: 8,
             keep_data: false,
+            micro_insert_batch_rows: 1,
         }
     }
 }
@@ -66,8 +76,10 @@ fn print_help() {
          --olap-threads N              Concurrent TPC-H threads (default 2)\n\
          --duration-secs N             Measurement duration in seconds (default 60)\n\
          --warmup-secs N               Warmup duration in seconds (default 5)\n\
-         --workload mixed|tpcc|tpch    Workload mode (default mixed)\n\
+         --workload mixed|tpcc|tpch|micro-insert    Workload mode (default mixed)\n\
          --insert-batch-size N         Number of rows per insert batch (default 1000)\n\
+         --load-threads N              Concurrent connections for initial data load (default 8)\n\
+         --micro-insert-batch-rows N   Rows per INSERT statement in --workload micro-insert (default 1)\n\
          --keep-data                   Preserve run directory after completion"
     );
 }
@@ -115,12 +127,27 @@ fn parse_args() -> Result<Config, String> {
                 "mixed" => cfg.workload = WorkloadMode::Mixed,
                 "tpcc" => cfg.workload = WorkloadMode::Tpcc,
                 "tpch" => cfg.workload = WorkloadMode::Tpch,
+                "micro-insert" => cfg.workload = WorkloadMode::MicroInsert,
                 _ => return Err(format!("invalid --workload: {val}")),
             },
+            "--micro-insert-batch-rows" => {
+                cfg.micro_insert_batch_rows = val
+                    .parse()
+                    .map_err(|_| "invalid --micro-insert-batch-rows")?;
+                if cfg.micro_insert_batch_rows == 0 {
+                    return Err("--micro-insert-batch-rows must be positive".to_owned());
+                }
+            }
             "--insert-batch-size" => {
                 cfg.insert_batch_size = val.parse().map_err(|_| "invalid --insert-batch-size")?;
                 if cfg.insert_batch_size == 0 {
                     return Err("--insert-batch-size must be positive".to_owned());
+                }
+            }
+            "--load-threads" => {
+                cfg.load_threads = val.parse().map_err(|_| "invalid --load-threads")?;
+                if cfg.load_threads == 0 {
+                    return Err("--load-threads must be positive".to_owned());
                 }
             }
             other => return Err(format!("unknown option: {other}")),
@@ -392,10 +419,22 @@ fn provision_profiles_and_schema(
     let olap_profile_sql = format!(
         "CREATE WORKLOAD PROFILE IF NOT EXISTS bench_olap FROM large_analytical WITH (memory_max_bytes = {olap_mem}, max_invocation_scan_work = {olap_scan_work}, max_total_result_bytes = {olap_result_bytes}, spill_max_bytes = {olap_spill_bytes}, max_deadline_ms = {olap_deadline});"
     );
+    // The initial data load runs cfg.load_threads concurrent interactive-sql
+    // submissions as the "admin" principal. Left unassigned, "admin" keeps
+    // the built-in small_operational profile (max_active_per_principal = 16),
+    // which rejects most of those submissions with StagingError::ResourceLimit
+    // once --load-threads exceeds it. Give "admin" a profile sized to the
+    // requested load concurrency, with headroom for stragglers.
+    let load_concurrency = (cfg.load_threads.max(1) as u64 * 2).clamp(64, 256);
+    let load_profile_sql = format!(
+        "CREATE WORKLOAD PROFILE IF NOT EXISTS bench_load FROM large_operational WITH (max_active_per_principal = {load_concurrency}, max_active_for_profile = {load_concurrency}, max_pending_per_principal = {load_concurrency}, max_live_reservations_per_principal = {load_concurrency});"
+    );
     let pre_stmts = [
         "CREATE SCHEMA IF NOT EXISTS bench;",
         oltp_profile_sql.as_str(),
         olap_profile_sql.as_str(),
+        load_profile_sql.as_str(),
+        "ALTER USER admin WORKLOAD PROFILE bench_load;",
     ];
     for stmt in pre_stmts {
         run_admin_sql(cfg, logger, stmt)?;
@@ -600,242 +639,301 @@ fn generate_and_load_data(
     admin_scope: &Path,
     query_dir: &Path,
 ) -> Result<(), String> {
-    let batch_path = query_dir.join("load_batch.sql");
-    let load_batch = |sql: &str| -> Result<(), String> {
-        fs::write(&batch_path, sql).map_err(|e| e.to_string())?;
-        let t0 = Instant::now();
-        let res = run_interactive_sql(
-            cfg,
-            &cfg.admin_credentials,
-            "admin",
-            admin_scope,
-            "operational",
-            &batch_path,
-        );
-        let elapsed_us = t0.elapsed().as_micros() as u64;
-        log_query(
-            logger,
-            "data_load",
-            "admin",
-            "operational",
-            elapsed_us,
-            res.is_ok(),
-            sql.trim_end(),
-        );
-        res
-    };
-    let (warehouses, items, h_orders) = dataset_sizes(cfg.size_gb);
-    let lineitems_per_order = LINEITEMS_PER_ORDER;
-    let total_lineitems = h_orders * lineitems_per_order;
-    println!(
-        "prdb-bench: sizing load for {:.2} GB -> {warehouses} warehouses, {items} items, {h_orders} orders, {total_lineitems} lineitems (~{:.2} GB estimated, approximate)",
-        cfg.size_gb,
-        total_lineitems as f64 * LINEITEM_ROW_BYTES as f64 / (1024.0 * 1024.0 * 1024.0)
-    );
-
-    // region/nation/warehouse/district are single-row-per-statement INSERTs,
-    // flushed in <=60-statement/<=60KB chunks like item/h_orders/lineitem
-    // below. warehouses now scales with the requested --size-gb (see
-    // dataset_sizes), so this can no longer be sent as one unbounded batch:
-    // doing so already silently overflowed MAX_SQL_BYTES (65,536 bytes, see
-    // engine/src/client_sql.rs) for any multi-GB target.
-    let mut sql = String::with_capacity(64 * 1024);
-    let mut stmt_count = 0usize;
-    let flush_if_needed =
-        |sql: &mut String, stmt_count: &mut usize, stmt: &str| -> Result<(), String> {
-            if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
-                load_batch(sql)?;
-                sql.clear();
-                *stmt_count = 0;
-            }
-            sql.push_str(stmt);
-            *stmt_count += 1;
-            if *stmt_count >= 60 {
-                load_batch(sql)?;
-                sql.clear();
-                *stmt_count = 0;
-            }
-            Ok(())
+    let load_threads = cfg.load_threads.max(1);
+    let (sender, receiver) = mpsc::sync_channel::<String>(load_threads * 4);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let failed = Arc::new(AtomicBool::new(false));
+    let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mut workers = Vec::with_capacity(load_threads);
+    for worker_id in 0..load_threads {
+        let receiver = Arc::clone(&receiver);
+        let failed = Arc::clone(&failed);
+        let first_error = Arc::clone(&first_error);
+        let logger = Arc::clone(logger);
+        let admin_credentials = cfg.admin_credentials.clone();
+        let admin_scope = admin_scope.to_path_buf();
+        let batch_path = query_dir.join(format!("load_batch_{worker_id}.sql"));
+        let local_cfg = Config {
+            address: cfg.address.clone(),
+            admin_credentials: admin_credentials.clone(),
+            prdb_client: cfg.prdb_client.clone(),
+            ..Config::default()
         };
-    for r in 0..5 {
-        flush_if_needed(
-            &mut sql,
-            &mut stmt_count,
-            &format!("INSERT INTO region VALUES ({r}, 'REGION_{r}');\n"),
-        )?;
+        workers.push(thread::spawn(move || loop {
+            let sql = {
+                let rx = receiver.lock().unwrap();
+                rx.recv()
+            };
+            let sql = match sql {
+                Ok(sql) => sql,
+                Err(_) => break,
+            };
+            if let Err(e) = fs::write(&batch_path, &sql) {
+                let mut slot = first_error.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(e.to_string());
+                }
+                failed.store(true, Ordering::Relaxed);
+                continue;
+            }
+            let t0 = Instant::now();
+            let res = run_interactive_sql(
+                &local_cfg,
+                &admin_credentials,
+                "admin",
+                &admin_scope,
+                "operational",
+                &batch_path,
+            );
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            log_query(
+                &logger,
+                "data_load",
+                "admin",
+                "operational",
+                elapsed_us,
+                res.is_ok(),
+                sql.trim_end(),
+            );
+            if let Err(e) = res {
+                let mut slot = first_error.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(e);
+                }
+                failed.store(true, Ordering::Relaxed);
+            }
+        }));
     }
-    for n in 0..25 {
-        flush_if_needed(
-            &mut sql,
-            &mut stmt_count,
-            &format!(
-                "INSERT INTO nation VALUES ({n}, 'NATION_{n}', {});\n",
-                n % 5
-            ),
-        )?;
-    }
-    for w in 1..=warehouses {
-        flush_if_needed(
-            &mut sql,
-            &mut stmt_count,
-            &format!("INSERT INTO warehouse VALUES ({w}, 'WH_{w}', 300000.00, 0.0500);\n"),
-        )?;
-        for d in 1..=10 {
+    let load_batch = |sql: &str| -> Result<(), String> {
+        if failed.load(Ordering::Relaxed) {
+            return Err("data load aborted after a worker failure".to_owned());
+        }
+        sender
+            .send(sql.to_owned())
+            .map_err(|_| "load worker pool closed unexpectedly".to_owned())
+    };
+    let result: Result<(), String> = (|| {
+        let (warehouses, items, h_orders) = dataset_sizes(cfg.size_gb);
+        let lineitems_per_order = LINEITEMS_PER_ORDER;
+        let total_lineitems = h_orders * lineitems_per_order;
+        println!(
+            "prdb-bench: sizing load for {:.2} GB -> {warehouses} warehouses, {items} items, {h_orders} orders, {total_lineitems} lineitems (~{:.2} GB estimated, approximate)",
+            cfg.size_gb,
+            total_lineitems as f64 * LINEITEM_ROW_BYTES as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+
+        // region/nation/warehouse/district are single-row-per-statement INSERTs,
+        // flushed in <=60-statement/<=60KB chunks like item/h_orders/lineitem
+        // below. warehouses now scales with the requested --size-gb (see
+        // dataset_sizes), so this can no longer be sent as one unbounded batch:
+        // doing so already silently overflowed MAX_SQL_BYTES (65,536 bytes, see
+        // engine/src/client_sql.rs) for any multi-GB target.
+        let mut sql = String::with_capacity(64 * 1024);
+        let mut stmt_count = 0usize;
+        let flush_if_needed =
+            |sql: &mut String, stmt_count: &mut usize, stmt: &str| -> Result<(), String> {
+                if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
+                    load_batch(sql)?;
+                    sql.clear();
+                    *stmt_count = 0;
+                }
+                sql.push_str(stmt);
+                *stmt_count += 1;
+                if *stmt_count >= 60 {
+                    load_batch(sql)?;
+                    sql.clear();
+                    *stmt_count = 0;
+                }
+                Ok(())
+            };
+        for r in 0..5 {
+            flush_if_needed(
+                &mut sql,
+                &mut stmt_count,
+                &format!("INSERT INTO region VALUES ({r}, 'REGION_{r}');\n"),
+            )?;
+        }
+        for n in 0..25 {
             flush_if_needed(
                 &mut sql,
                 &mut stmt_count,
                 &format!(
-                    "INSERT INTO district VALUES ({d}, {w}, 'DIST_{w}_{d}', 30000.00, 3001);\n"
+                    "INSERT INTO nation VALUES ({n}, 'NATION_{n}', {});\n",
+                    n % 5
                 ),
             )?;
         }
-    }
-    if !sql.is_empty() {
-        load_batch(&sql)?;
-        sql.clear();
-    }
-
-    // Load items and h_orders/lineitem in multi-row INSERTs respecting --insert-batch-size
-    // (clamped to MAX_EXECUTOR_ROW_HANDLES = 4096 per transaction and <= 60 statements per batch).
-    let effective_batch_rows = cfg.insert_batch_size.min(4096);
-    if cfg.insert_batch_size > 4096 {
-        println!(
-            "prdb-bench: clamping --insert-batch-size {} to 4096 rows per transaction (MAX_EXECUTOR_ROW_HANDLES)",
-            cfg.insert_batch_size
-        );
-    }
-    let rows_per_stmt = effective_batch_rows.div_ceil(60).clamp(1, 64);
-
-    let mut pending_rows = 0usize;
-    let mut stmt_count = 0usize;
-    let mut i = 1usize;
-    while i <= items {
-        let max_this_stmt = rows_per_stmt
-            .min(effective_batch_rows - pending_rows)
-            .max(1);
-        let end = (i + max_this_stmt - 1).min(items);
-        let mut stmt = String::from("INSERT INTO item VALUES ");
-        for k in i..=end {
-            if k > i {
-                stmt.push_str(", ");
+        for w in 1..=warehouses {
+            flush_if_needed(
+                &mut sql,
+                &mut stmt_count,
+                &format!("INSERT INTO warehouse VALUES ({w}, 'WH_{w}', 300000.00, 0.0500);\n"),
+            )?;
+            for d in 1..=10 {
+                flush_if_needed(
+                    &mut sql,
+                    &mut stmt_count,
+                    &format!(
+                        "INSERT INTO district VALUES ({d}, {w}, 'DIST_{w}_{d}', 30000.00, 3001);\n"
+                    ),
+                )?;
             }
-            stmt.push_str(&format!(
-                "({k}, 'ITEM_{k}', {:.2})",
-                10.0 + (k % 100) as f64
-            ));
         }
-        stmt.push_str(";\n");
-        if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
+        if !sql.is_empty() {
             load_batch(&sql)?;
             sql.clear();
-            pending_rows = 0;
-            stmt_count = 0;
         }
-        sql.push_str(&stmt);
-        pending_rows += end - i + 1;
-        stmt_count += 1;
-        i = end + 1;
-        if pending_rows >= effective_batch_rows || stmt_count >= 60 {
-            load_batch(&sql)?;
-            sql.clear();
-            pending_rows = 0;
-            stmt_count = 0;
-        }
-    }
-    if !sql.is_empty() {
-        load_batch(&sql)?;
-        sql.clear();
-    }
 
-    pending_rows = 0;
-    stmt_count = 0;
-    let mut o = 1usize;
-    while o <= h_orders {
-        let max_this_stmt = rows_per_stmt
-            .min(effective_batch_rows - pending_rows)
-            .max(1);
-        let end = (o + max_this_stmt - 1).min(h_orders);
-        let mut stmt = String::from("INSERT INTO h_orders VALUES ");
-        for k in o..=end {
-            if k > o {
-                stmt.push_str(", ");
-            }
-            stmt.push_str(&format!(
-                "({k}, {}, 'O', {:.2}, {})",
-                (k % 1000) + 1,
-                100.0 + (k % 500) as f64,
-                19950101 + (k % 1000)
-            ));
+        // Load items and h_orders/lineitem in multi-row INSERTs respecting --insert-batch-size
+        // (clamped to MAX_EXECUTOR_ROW_HANDLES = 4096 per transaction and <= 60 statements per batch).
+        let effective_batch_rows = cfg.insert_batch_size.min(4096);
+        if cfg.insert_batch_size > 4096 {
+            println!(
+                "prdb-bench: clamping --insert-batch-size {} to 4096 rows per transaction (MAX_EXECUTOR_ROW_HANDLES)",
+                cfg.insert_batch_size
+            );
         }
-        stmt.push_str(";\n");
-        if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
-            load_batch(&sql)?;
-            sql.clear();
-            pending_rows = 0;
-            stmt_count = 0;
-        }
-        sql.push_str(&stmt);
-        pending_rows += end - o + 1;
-        stmt_count += 1;
-        o = end + 1;
-        if pending_rows >= effective_batch_rows || stmt_count >= 60 {
-            load_batch(&sql)?;
-            sql.clear();
-            pending_rows = 0;
-            stmt_count = 0;
-        }
-    }
-    if !sql.is_empty() {
-        load_batch(&sql)?;
-        sql.clear();
-    }
+        let rows_per_stmt = effective_batch_rows.div_ceil(60).clamp(1, 1024);
 
-    pending_rows = 0;
-    stmt_count = 0;
-    let mut li_idx = 0usize;
-    while li_idx < total_lineitems {
-        let max_this_stmt = rows_per_stmt
-            .min(effective_batch_rows - pending_rows)
-            .max(1);
-        let end_idx = (li_idx + max_this_stmt).min(total_lineitems);
-        let mut stmt = String::from("INSERT INTO lineitem VALUES ");
-        for idx in li_idx..end_idx {
-            if idx > li_idx {
-                stmt.push_str(", ");
+        let mut pending_rows = 0usize;
+        let mut stmt_count = 0usize;
+        let mut i = 1usize;
+        while i <= items {
+            let max_this_stmt = rows_per_stmt
+                .min(effective_batch_rows - pending_rows)
+                .max(1);
+            let end = (i + max_this_stmt - 1).min(items);
+            let mut stmt = String::from("INSERT INTO item VALUES ");
+            for k in i..=end {
+                if k > i {
+                    stmt.push_str(", ");
+                }
+                stmt.push_str(&format!(
+                    "({k}, 'ITEM_{k}', {:.2})",
+                    10.0 + (k % 100) as f64
+                ));
             }
-            let k = (idx / lineitems_per_order) + 1;
-            let l = (idx % lineitems_per_order) + 1;
-            stmt.push_str(&format!(
-                "({k}, {}, {}, {l}, {:.2}, {:.2}, 0.05, 0.08, 'N', 'O', {})",
-                ((k + l) % items) + 1,
-                ((k + l) % 100) + 1,
-                (l * 5) as f64,
-                (l * 100) as f64,
-                19950201 + (k % 1000)
-            ));
+            stmt.push_str(";\n");
+            if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
+                load_batch(&sql)?;
+                sql.clear();
+                pending_rows = 0;
+                stmt_count = 0;
+            }
+            sql.push_str(&stmt);
+            pending_rows += end - i + 1;
+            stmt_count += 1;
+            i = end + 1;
+            if pending_rows >= effective_batch_rows || stmt_count >= 60 {
+                load_batch(&sql)?;
+                sql.clear();
+                pending_rows = 0;
+                stmt_count = 0;
+            }
         }
-        stmt.push_str(";\n");
-        if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
+        if !sql.is_empty() {
             load_batch(&sql)?;
             sql.clear();
-            pending_rows = 0;
-            stmt_count = 0;
         }
-        sql.push_str(&stmt);
-        pending_rows += end_idx - li_idx;
-        stmt_count += 1;
-        li_idx = end_idx;
-        if pending_rows >= effective_batch_rows || stmt_count >= 60 {
+
+        pending_rows = 0;
+        stmt_count = 0;
+        let mut o = 1usize;
+        while o <= h_orders {
+            let max_this_stmt = rows_per_stmt
+                .min(effective_batch_rows - pending_rows)
+                .max(1);
+            let end = (o + max_this_stmt - 1).min(h_orders);
+            let mut stmt = String::from("INSERT INTO h_orders VALUES ");
+            for k in o..=end {
+                if k > o {
+                    stmt.push_str(", ");
+                }
+                stmt.push_str(&format!(
+                    "({k}, {}, 'O', {:.2}, {})",
+                    (k % 1000) + 1,
+                    100.0 + (k % 500) as f64,
+                    19950101 + (k % 1000)
+                ));
+            }
+            stmt.push_str(";\n");
+            if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
+                load_batch(&sql)?;
+                sql.clear();
+                pending_rows = 0;
+                stmt_count = 0;
+            }
+            sql.push_str(&stmt);
+            pending_rows += end - o + 1;
+            stmt_count += 1;
+            o = end + 1;
+            if pending_rows >= effective_batch_rows || stmt_count >= 60 {
+                load_batch(&sql)?;
+                sql.clear();
+                pending_rows = 0;
+                stmt_count = 0;
+            }
+        }
+        if !sql.is_empty() {
             load_batch(&sql)?;
             sql.clear();
-            pending_rows = 0;
-            stmt_count = 0;
         }
+
+        pending_rows = 0;
+        stmt_count = 0;
+        let mut li_idx = 0usize;
+        while li_idx < total_lineitems {
+            let max_this_stmt = rows_per_stmt
+                .min(effective_batch_rows - pending_rows)
+                .max(1);
+            let end_idx = (li_idx + max_this_stmt).min(total_lineitems);
+            let mut stmt = String::from("INSERT INTO lineitem VALUES ");
+            for idx in li_idx..end_idx {
+                if idx > li_idx {
+                    stmt.push_str(", ");
+                }
+                let k = (idx / lineitems_per_order) + 1;
+                let l = (idx % lineitems_per_order) + 1;
+                stmt.push_str(&format!(
+                    "({k}, {}, {}, {l}, {:.2}, {:.2}, 0.05, 0.08, 'N', 'O', {})",
+                    ((k + l) % items) + 1,
+                    ((k + l) % 100) + 1,
+                    (l * 5) as f64,
+                    (l * 100) as f64,
+                    19950201 + (k % 1000)
+                ));
+            }
+            stmt.push_str(";\n");
+            if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
+                load_batch(&sql)?;
+                sql.clear();
+                pending_rows = 0;
+                stmt_count = 0;
+            }
+            sql.push_str(&stmt);
+            pending_rows += end_idx - li_idx;
+            stmt_count += 1;
+            li_idx = end_idx;
+            if pending_rows >= effective_batch_rows || stmt_count >= 60 {
+                load_batch(&sql)?;
+                sql.clear();
+                pending_rows = 0;
+                stmt_count = 0;
+            }
+        }
+        if !sql.is_empty() {
+            load_batch(&sql)?;
+        }
+        Ok(())
+    })();
+    drop(sender);
+    for worker in workers {
+        let _ = worker.join();
     }
-    if !sql.is_empty() {
-        load_batch(&sql)?;
+    if let Some(message) = first_error.lock().unwrap().clone() {
+        return Err(message);
     }
-    Ok(())
+    result
 }
 
 #[derive(Default)]
@@ -843,6 +941,74 @@ struct QueryStats {
     latencies_us: Vec<u64>,
     errors: u64,
     logged_err: bool,
+    /// Populated only by `--workload micro-insert`: per-call client-side
+    /// phase breakdown, for attributing where latency goes.
+    connect_us: Vec<u64>,
+    upload_us: Vec<u64>,
+    start_us: Vec<u64>,
+}
+
+/// Collapse the runner's outcome variants into the `Ok(())`/`Err(reason)`
+/// shape the existing stats/logging code already expects, matching the
+/// success criteria `prdb-client interactive-sql` used to enforce via its
+/// process exit status (only a fully committed, result-intact package counts
+/// as success).
+fn autocommit_result(
+    outcome: Result<prdb_engine::client_sql_runner::AutocommitOutcome, String>,
+) -> Result<(), String> {
+    use prdb_engine::client_sql_runner::AutocommitOutcome;
+    match outcome {
+        Ok(AutocommitOutcome::Completed) => Ok(()),
+        Ok(AutocommitOutcome::ResultLost) => Err("package result was lost".to_owned()),
+        Ok(AutocommitOutcome::Failed) => Err("package failed".to_owned()),
+        Ok(AutocommitOutcome::Unknown) => Err("package outcome unknown".to_owned()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Print the engine's own commit-latency histograms (populated from every
+/// commit across the whole instance, not just this benchmark run), so
+/// before/after comparisons of commit-path changes have a number that isn't
+/// polluted by client-side connection/process overhead. Bucket boundaries are
+/// fixed by the server: <=1ms, <=5ms, <=10ms, <=50ms, <=100ms, >100ms.
+fn print_commit_latency_histogram(cfg: &Config, address: std::net::SocketAddr) {
+    use prdb_engine::client_credentials::read_client_credentials;
+    use prdb_engine::client_submit::AdminClient;
+
+    let mut admin_creds = match read_client_credentials(&cfg.admin_credentials) {
+        Ok(creds) => creds,
+        Err(e) => {
+            eprintln!("prdb-bench: failed to read admin credentials for histogram: {e}");
+            return;
+        }
+    };
+    let mut admin = match AdminClient::connect_authenticated(
+        address,
+        admin_creds.token_id,
+        &mut admin_creds.token_secret,
+    ) {
+        Ok(admin) => admin,
+        Err(e) => {
+            eprintln!("prdb-bench: failed to connect for commit-latency histogram: {e}");
+            return;
+        }
+    };
+    match admin.list_runtime_invocations_page(1, None) {
+        Ok(page) => {
+            println!(
+                "\nEngine commit-latency histogram (bucket upper bounds: <=1ms <=5ms <=10ms <=50ms <=100ms >100ms):"
+            );
+            println!(
+                "  commit_latency:           {:?}",
+                page.invocation_commit_latency_buckets
+            );
+            println!(
+                "  redb_write_acquisition:   {:?}",
+                page.invocation_redb_write_acquisition_buckets
+            );
+        }
+        Err(e) => eprintln!("prdb-bench: failed to read commit-latency histogram: {e}"),
+    }
 }
 
 fn percentile(sorted: &[u64], pct: f64) -> u64 {
@@ -851,6 +1017,17 @@ fn percentile(sorted: &[u64], pct: f64) -> u64 {
     }
     let idx = ((sorted.len() as f64 - 1.0) * pct).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Print one `--workload micro-insert` client-side phase's p50/p95/p99, in
+/// microseconds (these durations are too short for the millisecond-rounded
+/// columns the main table uses).
+fn print_phase_breakdown(samples_us: &mut [u64], label: &str) {
+    samples_us.sort_unstable();
+    let p50 = percentile(samples_us, 0.50);
+    let p95 = percentile(samples_us, 0.95);
+    let p99 = percentile(samples_us, 0.99);
+    println!("  phase {label:<14} p50={p50:>8}us p95={p95:>8}us p99={p99:>8}us");
 }
 
 type QueryFiles = Vec<(&'static str, PathBuf)>;
@@ -1051,13 +1228,14 @@ fn run() -> Result<(), String> {
     let record = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
 
+    let bench_address: std::net::SocketAddr = cfg
+        .address
+        .parse()
+        .map_err(|e| format!("invalid --address {}: {e}", cfg.address))?;
+
     if cfg.workload == WorkloadMode::Mixed || cfg.workload == WorkloadMode::Tpcc {
         let (warehouses, _, _) = dataset_sizes(cfg.size_gb);
         for tid in 0..cfg.oltp_threads {
-            let cfg_ref = Arc::new(&cfg);
-            let _ = cfg_ref;
-            let addr = cfg.address.clone();
-            let client = cfg.prdb_client.clone();
             let creds = oltp_creds.clone();
             let scope = oltp_scope.clone();
             let w_id = (tid % warehouses) + 1;
@@ -1073,33 +1251,49 @@ fn run() -> Result<(), String> {
                     *path = pay_path.clone();
                 }
             }
+            let receipt_path = query_dir.join(format!("bench_oltp_receipt_t{tid}.receipt"));
             let stats_c = Arc::clone(&stats);
             let logger_c = Arc::clone(&logger);
             let stop_c = Arc::clone(&stop);
             let rec_c = Arc::clone(&record);
 
             handles.push(thread::spawn(move || {
-                let local_cfg = Config {
-                    address: addr,
-                    admin_credentials: creds.clone(),
-                    prdb_client: client,
-                    ..Config::default()
-                };
+                let credentials =
+                    match prdb_engine::client_credentials::read_client_credentials(&creds) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("prdb-bench: failed to read oltp credentials: {e}");
+                            return;
+                        }
+                    };
+                let token_id = credentials.token_id;
+                let token_secret = zeroize::Zeroizing::new(credentials.token_secret);
+                let scope_bytes = fs::read(&scope).unwrap_or_default();
+                let queries: Vec<(&str, Vec<u8>)> = queries
+                    .iter()
+                    .map(|(name, path)| (*name, fs::read(path).unwrap_or_default()))
+                    .collect();
                 let mut idx = 0usize;
                 while !stop_c.load(Ordering::Relaxed) {
-                    let (qname, qpath) = &queries[idx % queries.len()];
+                    let (qname, sql) = &queries[idx % queries.len()];
                     idx += 1;
+                    let call_credentials = prdb_engine::client_protocol::ClientCredentials {
+                        token_id,
+                        token_secret: *token_secret,
+                    };
                     let t0 = Instant::now();
-                    let res = run_interactive_sql(
-                        &local_cfg,
-                        &creds,
-                        "bench_oltp_user",
-                        &scope,
-                        "operational",
-                        qpath,
+                    let outcome = prdb_engine::client_sql_runner::run_autocommit_sql(
+                        bench_address,
+                        call_credentials,
+                        "bench",
+                        sql,
+                        &scope_bytes,
+                        &receipt_path,
+                        &mut [],
+                        60_000,
                     );
                     let elapsed_us = t0.elapsed().as_micros() as u64;
-                    let sql_text = fs::read_to_string(qpath).unwrap_or_default();
+                    let res = autocommit_result(outcome);
                     log_query(
                         &logger_c,
                         qname,
@@ -1107,7 +1301,7 @@ fn run() -> Result<(), String> {
                         "operational",
                         elapsed_us,
                         res.is_ok(),
-                        sql_text.trim_end(),
+                        &String::from_utf8_lossy(sql),
                     );
                     if let Err(ref e) = res {
                         let mut map = stats_c.lock().unwrap();
@@ -1130,39 +1324,53 @@ fn run() -> Result<(), String> {
     }
 
     if cfg.workload == WorkloadMode::Mixed || cfg.workload == WorkloadMode::Tpch {
-        for _ in 0..cfg.olap_threads {
-            let addr = cfg.address.clone();
-            let client = cfg.prdb_client.clone();
+        for tid in 0..cfg.olap_threads {
             let creds = olap_creds.clone();
             let scope = olap_scope.clone();
             let queries = olap_paths.clone();
+            let receipt_path = query_dir.join(format!("bench_olap_receipt_t{tid}.receipt"));
             let stats_c = Arc::clone(&stats);
             let logger_c = Arc::clone(&logger);
             let stop_c = Arc::clone(&stop);
             let rec_c = Arc::clone(&record);
 
             handles.push(thread::spawn(move || {
-                let local_cfg = Config {
-                    address: addr,
-                    admin_credentials: creds.clone(),
-                    prdb_client: client,
-                    ..Config::default()
-                };
+                let credentials =
+                    match prdb_engine::client_credentials::read_client_credentials(&creds) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("prdb-bench: failed to read olap credentials: {e}");
+                            return;
+                        }
+                    };
+                let token_id = credentials.token_id;
+                let token_secret = zeroize::Zeroizing::new(credentials.token_secret);
+                let scope_bytes = fs::read(&scope).unwrap_or_default();
+                let queries: Vec<(&str, Vec<u8>)> = queries
+                    .iter()
+                    .map(|(name, path)| (*name, fs::read(path).unwrap_or_default()))
+                    .collect();
                 let mut idx = 0usize;
                 while !stop_c.load(Ordering::Relaxed) {
-                    let (qname, qpath) = &queries[idx % queries.len()];
+                    let (qname, sql) = &queries[idx % queries.len()];
                     idx += 1;
+                    let call_credentials = prdb_engine::client_protocol::ClientCredentials {
+                        token_id,
+                        token_secret: *token_secret,
+                    };
                     let t0 = Instant::now();
-                    let res = run_interactive_sql(
-                        &local_cfg,
-                        &creds,
-                        "bench_olap_user",
-                        &scope,
-                        "analytical",
-                        qpath,
+                    let outcome = prdb_engine::client_sql_runner::run_autocommit_sql(
+                        bench_address,
+                        call_credentials,
+                        "bench",
+                        sql,
+                        &scope_bytes,
+                        &receipt_path,
+                        &mut [],
+                        600_000,
                     );
                     let elapsed_us = t0.elapsed().as_micros() as u64;
-                    let sql_text = fs::read_to_string(qpath).unwrap_or_default();
+                    let res = autocommit_result(outcome);
                     log_query(
                         &logger_c,
                         qname,
@@ -1170,7 +1378,7 @@ fn run() -> Result<(), String> {
                         "analytical",
                         elapsed_us,
                         res.is_ok(),
-                        sql_text.trim_end(),
+                        &String::from_utf8_lossy(sql),
                     );
                     if let Err(ref e) = res {
                         let mut map = stats_c.lock().unwrap();
@@ -1190,6 +1398,110 @@ fn run() -> Result<(), String> {
                 }
             }));
         }
+    }
+
+    if cfg.workload == WorkloadMode::MicroInsert {
+        let creds = cfg.admin_credentials.clone();
+        let scope = load_scope.clone();
+        let batch_rows = cfg.micro_insert_batch_rows;
+        let receipt_path = query_dir.join("bench_micro_insert_receipt.receipt");
+        let stats_c = Arc::clone(&stats);
+        let logger_c = Arc::clone(&logger);
+        let stop_c = Arc::clone(&stop);
+        let rec_c = Arc::clone(&record);
+
+        handles.push(thread::spawn(move || {
+            let credentials =
+                match prdb_engine::client_credentials::read_client_credentials(&creds) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("prdb-bench: failed to read micro-insert credentials: {e}");
+                        return;
+                    }
+                };
+            let token_id = credentials.token_id;
+            let token_secret = zeroize::Zeroizing::new(credentials.token_secret);
+            let scope_bytes = fs::read(&scope).unwrap_or_default();
+            let qname = "micro_insert";
+            // A key range well above anything --size-gb could plausibly
+            // load, plus a per-run salt, so repeated runs against the same
+            // (possibly --keep-data) database never collide on o_orderkey.
+            let salt = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64;
+            let mut next_key: u64 = 10_000_000_000u64 + (salt % 1_000_000_000);
+            while !stop_c.load(Ordering::Relaxed) {
+                let mut sql = String::from("INSERT INTO h_orders VALUES ");
+                for row in 0..batch_rows {
+                    if row > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push_str(&format!(
+                        "({next_key}, {}, 'O', {:.2}, {})",
+                        (next_key % 1000) + 1,
+                        100.0 + (next_key % 500) as f64,
+                        19950101 + (next_key % 1000),
+                    ));
+                    next_key += 1;
+                }
+                sql.push_str(";\n");
+                let call_credentials = prdb_engine::client_protocol::ClientCredentials {
+                    token_id,
+                    token_secret: *token_secret,
+                };
+                let t0 = Instant::now();
+                let outcome_and_timing = prdb_engine::client_sql_runner::run_autocommit_sql_with_timing(
+                    bench_address,
+                    call_credentials,
+                    "bench",
+                    sql.as_bytes(),
+                    &scope_bytes,
+                    &receipt_path,
+                    &mut [],
+                    60_000,
+                );
+                let elapsed_us = t0.elapsed().as_micros() as u64;
+                let (outcome, timing) = match outcome_and_timing {
+                    Ok((outcome, timing)) => (Ok(outcome), Some(timing)),
+                    Err(e) => (Err(e), None),
+                };
+                let res = autocommit_result(outcome);
+                log_query(
+                    &logger_c,
+                    qname,
+                    "bench_micro_insert_user",
+                    "operational",
+                    elapsed_us,
+                    res.is_ok(),
+                    &sql,
+                );
+                if let Err(ref e) = res {
+                    let mut map = stats_c.lock().unwrap();
+                    let entry = map.entry(qname.to_owned()).or_default();
+                    if !entry.logged_err {
+                        entry.logged_err = true;
+                        eprintln!("prdb-bench: first error for {qname}: {e}");
+                    }
+                    if rec_c.load(Ordering::Relaxed) {
+                        entry.errors += 1;
+                    }
+                } else if rec_c.load(Ordering::Relaxed) {
+                    let mut map = stats_c.lock().unwrap();
+                    let entry = map.entry(qname.to_owned()).or_default();
+                    entry.latencies_us.push(elapsed_us);
+                    if let Some(timing) = timing {
+                        entry
+                            .connect_us
+                            .push(timing.connect_and_auth.as_micros() as u64);
+                        entry
+                            .upload_us
+                            .push(timing.upload_and_seal.as_micros() as u64);
+                        entry.start_us.push(timing.start_and_drain.as_micros() as u64);
+                    }
+                }
+            }
+        }));
     }
 
     println!("prdb-bench: warming up for {}s...", cfg.warmup_secs);
@@ -1225,7 +1537,14 @@ fn run() -> Result<(), String> {
             "  \"{name}\": {{\"count\": {cnt}, \"errors\": {}, \"min_ms\": {min:.3}, \"p50_ms\": {p50:.3}, \"p95_ms\": {p95:.3}, \"p99_ms\": {p99:.3}, \"max_ms\": {max:.3}}}",
             st.errors
         ));
+        if !st.connect_us.is_empty() {
+            print_phase_breakdown(&mut st.connect_us, "connect+auth");
+            print_phase_breakdown(&mut st.upload_us, "upload+seal");
+            print_phase_breakdown(&mut st.start_us, "start+drain");
+        }
     }
+
+    print_commit_latency_histogram(&cfg, bench_address);
 
     let results_path = run_dir.join("results.json");
     let mut f = File::create(&results_path).map_err(|e| e.to_string())?;

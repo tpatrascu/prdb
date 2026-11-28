@@ -443,10 +443,51 @@ impl ClientConnectionSession {
                 )
                 .map_err(ClientSessionError::Staging)?;
         }
+        // Small `SqlText` submissions carry their parameter/SQL-text bytes
+        // directly in this PREPARE frame instead of separate chunk-upload +
+        // SEAL round trips. Upload (skipping any stream declared 0 bytes,
+        // since `upload_chunk` rejects empty chunks) and seal immediately,
+        // so the response below can tell the client it's already sealed.
+        let sealed = if prepare.inline_submit {
+            if !prepare.inline_parameters.is_empty() {
+                staging
+                    .upload_chunk(
+                        self.staging_owner()?,
+                        reservation.invocation_id,
+                        crate::supervisor::ChunkKind::Parameters,
+                        0,
+                        &prepare.inline_parameters,
+                    )
+                    .map_err(ClientSessionError::Staging)?;
+            }
+            if !prepare.inline_sql_data.is_empty() {
+                staging
+                    .upload_chunk(
+                        self.staging_owner()?,
+                        reservation.invocation_id,
+                        crate::supervisor::ChunkKind::SqlData,
+                        0,
+                        &prepare.inline_sql_data,
+                    )
+                    .map_err(ClientSessionError::Staging)?;
+            }
+            staging
+                .seal(self.staging_owner()?, reservation.invocation_id)
+                .map_err(ClientSessionError::Staging)?;
+            true
+        } else {
+            false
+        };
         let invocation_id = encode_lower_hex_id(reservation.invocation_id);
-        let payload = format!(
-            "{{\"invocation_id\":\"{invocation_id}\",\"artifact_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"parameter_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sql_data_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES}}}"
-        );
+        let payload = if sealed {
+            format!(
+                "{{\"invocation_id\":\"{invocation_id}\",\"artifact_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"parameter_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sql_data_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sealed\":true}}"
+            )
+        } else {
+            format!(
+                "{{\"invocation_id\":\"{invocation_id}\",\"artifact_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"parameter_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sql_data_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES}}}"
+            )
+        };
         Ok(ClientFrame {
             kind: 100,
             request_id: request.request_id,

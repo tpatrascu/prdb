@@ -425,11 +425,11 @@ pub(super) fn one_redb_commit_can_publish_rows_indexes_catalog_audit_and_outcome
                 invocation_id: id(4),
                 principal_id: id(9),
                 retention_deadline_us: 9_999,
-                rows: &[RowWrite {
+                rows: std::borrow::Cow::Borrowed(&[RowWrite {
                     key: row_key,
                     expected_version: None,
                     payload: Some(b"row".to_vec()),
-                }],
+                }]),
                 indexes: &[IndexWrite {
                     key: index_key.clone(),
                     row_key,
@@ -482,11 +482,11 @@ pub(super) fn one_redb_commit_can_publish_rows_indexes_catalog_audit_and_outcome
             invocation_id: id(5),
             principal_id: id(9),
             retention_deadline_us: 9_999,
-            rows: &[RowWrite {
+            rows: std::borrow::Cow::Borrowed(&[RowWrite {
                 key: row_key,
                 expected_version: Some(1),
                 payload: Some(b"must-rollback".to_vec()),
-            }],
+            }]),
             indexes: &[IndexWrite {
                 key: index_key.clone(),
                 row_key,
@@ -995,11 +995,11 @@ pub(super) fn foreign_key_commit_checks_child_and_parent_changes_against_final_r
                 invocation_id: id(102),
                 principal_id: id(9),
                 retention_deadline_us: 9_999,
-                rows: &[RowWrite {
+                rows: std::borrow::Cow::Borrowed(&[RowWrite {
                     key: source_key,
                     expected_version: None,
                     payload: Some(missing_parent),
-                }],
+                }]),
                 indexes: &[],
                 foreign_keys: std::slice::from_ref(&foreign_key),
                 catalog_guards: &[],
@@ -1020,11 +1020,11 @@ pub(super) fn foreign_key_commit_checks_child_and_parent_changes_against_final_r
                 invocation_id: id(109),
                 principal_id: id(9),
                 retention_deadline_us: 9_999,
-                rows: &[RowWrite {
+                rows: std::borrow::Cow::Borrowed(&[RowWrite {
                     key: null_source_key,
                     expected_version: None,
                     payload: Some(null_child),
-                }],
+                }]),
                 indexes: &[],
                 foreign_keys: std::slice::from_ref(&foreign_key),
                 catalog_guards: &[],
@@ -1047,11 +1047,11 @@ pub(super) fn foreign_key_commit_checks_child_and_parent_changes_against_final_r
                 invocation_id: id(103),
                 principal_id: id(9),
                 retention_deadline_us: 9_999,
-                rows: &[RowWrite {
+                rows: std::borrow::Cow::Borrowed(&[RowWrite {
                     key: source_key,
                     expected_version: None,
                     payload: Some(child),
-                }],
+                }]),
                 indexes: &[],
                 foreign_keys: std::slice::from_ref(&foreign_key),
                 catalog_guards: &[],
@@ -1069,11 +1069,11 @@ pub(super) fn foreign_key_commit_checks_child_and_parent_changes_against_final_r
                 invocation_id: id(104),
                 principal_id: id(9),
                 retention_deadline_us: 9_999,
-                rows: &[RowWrite {
+                rows: std::borrow::Cow::Borrowed(&[RowWrite {
                     key: target_key,
                     expected_version: Some(1),
                     payload: None,
-                }],
+                }]),
                 indexes: &[],
                 foreign_keys: std::slice::from_ref(&foreign_key),
                 catalog_guards: &[],
@@ -1092,7 +1092,7 @@ pub(super) fn foreign_key_commit_checks_child_and_parent_changes_against_final_r
                 invocation_id: id(105),
                 principal_id: id(9),
                 retention_deadline_us: 9_999,
-                rows: &[
+                rows: std::borrow::Cow::Borrowed(&[
                     RowWrite {
                         key: source_key,
                         expected_version: Some(3),
@@ -1108,7 +1108,7 @@ pub(super) fn foreign_key_commit_checks_child_and_parent_changes_against_final_r
                         expected_version: Some(1),
                         payload: None,
                     },
-                ],
+                ]),
                 indexes: &[],
                 foreign_keys: std::slice::from_ref(&foreign_key),
                 catalog_guards: &[],
@@ -1173,11 +1173,11 @@ pub(super) fn foreign_key_row_visit_limit_aborts_the_whole_commit()
             invocation_id: id(111),
             principal_id: id(9),
             retention_deadline_us: 9_999,
-            rows: &[RowWrite {
+            rows: std::borrow::Cow::Borrowed(&[RowWrite {
                 key: updated_child_key,
                 expected_version: Some(1),
                 payload: Some(parent),
-            }],
+            }]),
             indexes: &[],
             foreign_keys: &foreign_keys,
             catalog_guards: &[],
@@ -1259,11 +1259,11 @@ pub(super) fn foreign_key_comparison_key_budget_aborts_large_keys_atomically()
                 invocation_id: id(113),
                 principal_id: id(9),
                 retention_deadline_us: 9_999,
-                rows: &[RowWrite {
+                rows: std::borrow::Cow::Borrowed(&[RowWrite {
                     key: updated_child_key,
                     expected_version: Some(1),
                     payload: Some(updated_child_payload),
-                }],
+                }]),
                 indexes: &[],
                 foreign_keys: std::slice::from_ref(&foreign_key),
                 catalog_guards: &[],
@@ -1402,7 +1402,7 @@ pub(super) fn concurrent_foreign_key_insert_and_parent_delete_cannot_both_commit
                     invocation_id: id(107),
                     principal_id: id(9),
                     retention_deadline_us: 9_999,
-                    rows: std::slice::from_ref(&source_write),
+                    rows: std::borrow::Cow::Borrowed(std::slice::from_ref(&source_write)),
                     indexes: &[],
                     foreign_keys: std::slice::from_ref(&child_fk),
                     catalog_guards: &[],
@@ -1421,7 +1421,7 @@ pub(super) fn concurrent_foreign_key_insert_and_parent_delete_cannot_both_commit
                     invocation_id: id(108),
                     principal_id: id(9),
                     retention_deadline_us: 9_999,
-                    rows: std::slice::from_ref(&target_write),
+                    rows: std::borrow::Cow::Borrowed(std::slice::from_ref(&target_write)),
                     indexes: &[],
                     foreign_keys: std::slice::from_ref(&foreign_key),
                     catalog_guards: &[],

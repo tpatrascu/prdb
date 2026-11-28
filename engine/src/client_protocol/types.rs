@@ -171,6 +171,19 @@ pub struct ClientPrepare {
     /// explicit transaction.
     pub transaction_id: Option<[u8; 16]>,
     pub package_id: Option<[u8; 16]>,
+    /// When true, `inline_parameters`/`inline_sql_data` carry this
+    /// submission's parameter/SQL-text bytes directly in this same PREPARE
+    /// frame (each exactly `parameter_bytes`/`sql_data_bytes` long, empty if
+    /// that stream is declared 0 bytes) instead of requiring separate
+    /// chunk-upload and SEAL round trips, for `SqlText` submissions small
+    /// enough to fit in one frame. An old server that doesn't recognize
+    /// these fields rejects the whole PREPARE with `InvalidPrepare` (a
+    /// graceful, recoverable per-request error, not a connection teardown),
+    /// so a client can safely try this first and fall back to the chunked
+    /// PREPARE/upload/SEAL path on the same connection.
+    pub inline_submit: bool,
+    pub inline_parameters: Vec<u8>,
+    pub inline_sql_data: Vec<u8>,
 }
 
 pub(super) enum PendingAdminAction {
