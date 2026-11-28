@@ -220,6 +220,9 @@ impl<'db> InvocationTransaction<'db> {
             loaded_schemas: HashMap::new(),
             loaded_indexes: HashMap::new(),
             loaded_foreign_keys: HashMap::new(),
+            loaded_checks: HashMap::new(),
+            loaded_write_grants: HashMap::new(),
+            loaded_write_policies: HashMap::new(),
             catalog_guards: HashMap::new(),
             max_index_changes: max_rows.saturating_mul(MAX_INDEX_CHANGES_PER_ROW),
             max_index_bytes: max_bytes,
@@ -422,6 +425,9 @@ impl<'db> InvocationTransaction<'db> {
         self.loaded_schemas.clear();
         self.loaded_indexes.clear();
         self.loaded_foreign_keys.clear();
+        self.loaded_checks.clear();
+        self.loaded_write_grants.clear();
+        self.loaded_write_policies.clear();
         self.snapshot.take();
         self.coordination.update_snapshot_pin_count(0);
         self.aborted = true;
@@ -438,6 +444,9 @@ impl<'db> InvocationTransaction<'db> {
         self.loaded_schemas.clear();
         self.loaded_indexes.clear();
         self.loaded_foreign_keys.clear();
+        self.loaded_checks.clear();
+        self.loaded_write_grants.clear();
+        self.loaded_write_policies.clear();
         self.index_bytes = 0;
         self.catalog_guards.clear();
         self.active_scan = None;

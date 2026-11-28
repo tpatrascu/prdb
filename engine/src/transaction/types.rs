@@ -246,6 +246,13 @@ impl From<CommitError> for TransactionError {
     }
 }
 
+/// Per-invocation cache of a table's catalog-derived grants for one acting
+/// principal: the principal's role closure plus the grants visible to it.
+pub(super) type LoadedWriteGrants = HashMap<([u8; 16], [u8; 16]), (HashSet<[u8; 16]>, Vec<Grant>)>;
+/// Per-invocation cache of a table's catalog-derived row/cell policies for
+/// one acting principal, alongside the policy-driving column ids.
+pub(super) type LoadedWritePolicies = HashMap<([u8; 16], [u8; 16]), (Vec<Policy>, Vec<[u8; 16]>)>;
+
 pub struct InvocationTransaction<'db> {
     pub(super) database: &'db Database,
     pub(super) snapshot: Option<RowSnapshot>,
@@ -255,6 +262,9 @@ pub struct InvocationTransaction<'db> {
     pub(super) loaded_schemas: HashMap<[u8; 16], CatalogTableSchema>,
     pub(super) loaded_indexes: HashMap<[u8; 16], Vec<CatalogIndexDefinition>>,
     pub(super) loaded_foreign_keys: HashMap<[u8; 16], ForeignKeyCheck>,
+    pub(super) loaded_checks: HashMap<[u8; 16], Vec<Expr>>,
+    pub(super) loaded_write_grants: LoadedWriteGrants,
+    pub(super) loaded_write_policies: LoadedWritePolicies,
     pub(super) catalog_guards: HashMap<Vec<u8>, Option<Vec<u8>>>,
     pub(super) max_index_changes: usize,
     pub(super) max_index_bytes: usize,

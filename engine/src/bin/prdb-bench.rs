@@ -225,46 +225,6 @@ fn run_admin_sql(cfg: &Config, logger: &QueryLogger, sql: &str) -> Result<String
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn run_interactive_sql(
-    cfg: &Config,
-    credentials: &Path,
-    user: &str,
-    scope: &Path,
-    workload_class: &str,
-    sql_file: &Path,
-) -> Result<(), String> {
-    let deadline_ms = if workload_class == "analytical" {
-        "600000"
-    } else {
-        "60000"
-    };
-    let out = Command::new(&cfg.prdb_client)
-        .args([
-            "interactive-sql",
-            "--address",
-            &cfg.address,
-            "--credentials",
-        ])
-        .arg(credentials)
-        .args(["--default-user", user, "--sql-file"])
-        .arg(sql_file)
-        .args(["--schema", "bench", "--scope"])
-        .arg(scope)
-        .args(["--deadline-ms", deadline_ms, "--workload", workload_class])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to spawn interactive-sql: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "interactive-sql failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(())
-}
-
 fn create_bench_users_and_credentials(
     cfg: &Config,
     oltp_creds_path: &Path,
@@ -428,9 +388,18 @@ fn provision_profiles_and_schema(
     // which rejects most of those submissions with StagingError::ResourceLimit
     // once --load-threads exceeds it. Give "admin" a profile sized to the
     // requested load concurrency, with headroom for stragglers.
+    //
+    // Each load batch is now submitted as a single autocommit package
+    // (see generate_and_load_data), so up to ~60 statements / ~4096 rows
+    // execute as ONE invocation rather than many. large_operational's
+    // default max_invocation_scan_work (131_072) was sized for one
+    // statement per invocation and is exceeded well before that many rows'
+    // worth of index-uniqueness/policy scan work completes, aborting the
+    // load with ScanBudgetExceeded. Reuse olap_scan_work's sizing (already
+    // generous and scaled with --size-gb) for the load profile too.
     let load_concurrency = (cfg.load_threads.max(1) as u64 * 2).clamp(64, 256);
     let load_profile_sql = format!(
-        "CREATE WORKLOAD PROFILE IF NOT EXISTS bench_load FROM large_operational WITH (max_active_per_principal = {load_concurrency}, max_active_for_profile = {load_concurrency}, max_pending_per_principal = {load_concurrency}, max_live_reservations_per_principal = {load_concurrency});"
+        "CREATE WORKLOAD PROFILE IF NOT EXISTS bench_load FROM large_operational WITH (max_active_per_principal = {load_concurrency}, max_active_for_profile = {load_concurrency}, max_pending_per_principal = {load_concurrency}, max_live_reservations_per_principal = {load_concurrency}, max_invocation_scan_work = {olap_scan_work});"
     );
     let pre_stmts = [
         "CREATE SCHEMA IF NOT EXISTS bench;",
@@ -647,6 +616,10 @@ fn generate_and_load_data(
     let receiver = Arc::new(Mutex::new(receiver));
     let failed = Arc::new(AtomicBool::new(false));
     let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let address: std::net::SocketAddr = cfg
+        .address
+        .parse()
+        .map_err(|e| format!("invalid address {}: {e}", cfg.address))?;
     let mut workers = Vec::with_capacity(load_threads);
     for worker_id in 0..load_threads {
         let receiver = Arc::clone(&receiver);
@@ -655,55 +628,78 @@ fn generate_and_load_data(
         let logger = Arc::clone(logger);
         let admin_credentials = cfg.admin_credentials.clone();
         let admin_scope = admin_scope.to_path_buf();
-        let batch_path = query_dir.join(format!("load_batch_{worker_id}.sql"));
-        let local_cfg = Config {
-            address: cfg.address.clone(),
-            admin_credentials: admin_credentials.clone(),
-            prdb_client: cfg.prdb_client.clone(),
-            ..Config::default()
-        };
-        workers.push(thread::spawn(move || loop {
-            let sql = {
-                let rx = receiver.lock().unwrap();
-                rx.recv()
-            };
-            let sql = match sql {
-                Ok(sql) => sql,
-                Err(_) => break,
-            };
-            if let Err(e) = fs::write(&batch_path, &sql) {
-                let mut slot = first_error.lock().unwrap();
-                if slot.is_none() {
-                    *slot = Some(e.to_string());
-                }
-                failed.store(true, Ordering::Relaxed);
-                continue;
-            }
-            let t0 = Instant::now();
-            let res = run_interactive_sql(
-                &local_cfg,
+        let receipt_path = query_dir.join(format!("load_receipt_t{worker_id}.receipt"));
+        workers.push(thread::spawn(move || {
+            let credentials = match prdb_engine::client_credentials::read_client_credentials(
                 &admin_credentials,
-                "admin",
-                &admin_scope,
-                "operational",
-                &batch_path,
-            );
-            let elapsed_us = t0.elapsed().as_micros() as u64;
-            log_query(
-                &logger,
-                "data_load",
-                "admin",
-                "operational",
-                elapsed_us,
-                res.is_ok(),
-                sql.trim_end(),
-            );
-            if let Err(e) = res {
-                let mut slot = first_error.lock().unwrap();
-                if slot.is_none() {
-                    *slot = Some(e);
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let mut slot = first_error.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(format!("failed to read admin credentials: {e}"));
+                    }
+                    failed.store(true, Ordering::Relaxed);
+                    return;
                 }
-                failed.store(true, Ordering::Relaxed);
+            };
+            let token_id = credentials.token_id;
+            let token_secret = zeroize::Zeroizing::new(credentials.token_secret);
+            let scope_bytes = match fs::read(&admin_scope) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let mut slot = first_error.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(format!("failed to read admin scope: {e}"));
+                    }
+                    failed.store(true, Ordering::Relaxed);
+                    return;
+                }
+            };
+            let mut persistent = None;
+            loop {
+                let sql = {
+                    let rx = receiver.lock().unwrap();
+                    rx.recv()
+                };
+                let sql = match sql {
+                    Ok(sql) => sql,
+                    Err(_) => break,
+                };
+                let call_credentials = prdb_engine::client_protocol::ClientCredentials {
+                    token_id,
+                    token_secret: *token_secret,
+                };
+                let t0 = Instant::now();
+                let outcome = prdb_engine::client_sql_runner::run_autocommit_sql(
+                    address,
+                    call_credentials,
+                    "bench",
+                    sql.as_bytes(),
+                    &scope_bytes,
+                    &receipt_path,
+                    &mut [],
+                    60_000,
+                    &mut persistent,
+                );
+                let elapsed_us = t0.elapsed().as_micros() as u64;
+                let res = autocommit_result(outcome);
+                log_query(
+                    &logger,
+                    "data_load",
+                    "admin",
+                    "operational",
+                    elapsed_us,
+                    res.is_ok(),
+                    sql.trim_end(),
+                );
+                if let Err(e) = res {
+                    let mut slot = first_error.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                    failed.store(true, Ordering::Relaxed);
+                }
             }
         }));
     }
@@ -1207,7 +1203,12 @@ fn run() -> Result<(), String> {
         "prdb-bench: generating data for target size {:.2} GB...",
         cfg.size_gb
     );
+    let load_started = Instant::now();
     generate_and_load_data(&cfg, &logger, &load_scope, &query_dir)?;
+    println!(
+        "prdb-bench: data load completed in {:?}",
+        load_started.elapsed()
+    );
 
     let (oltp_paths, olap_paths) = write_query_files(&query_dir)?;
     let oltp_scope = run_dir.join("oltp.scope");

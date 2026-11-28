@@ -1081,13 +1081,43 @@ impl<'db> InvocationTransaction<'db> {
         &mut self,
         table_id: [u8; 16],
     ) -> Result<CatalogTableProjection, TransactionError> {
-        let schema = self.load_catalog_table_schema(table_id)?;
+        let schema = if let Some(schema) = self.loaded_schemas.get(&table_id) {
+            schema.clone()
+        } else {
+            self.load_catalog_table_schema(table_id)?
+        };
         let principal_id = self.principal_id;
-        let (role_ids, grants) = self.load_catalog_grants(principal_id, &schema)?;
+        let grant_key = (table_id, principal_id);
+        let (role_ids, grants) = if let Some(cached) = self.loaded_write_grants.get(&grant_key) {
+            cached.clone()
+        } else {
+            let loaded = self.load_catalog_grants(principal_id, &schema)?;
+            self.loaded_write_grants.insert(grant_key, loaded.clone());
+            loaded
+        };
         let (policies, policy_driving_columns) =
-            self.load_catalog_policies_with_policy_inputs(principal_id, &schema, true)?;
-        let checks = self.load_catalog_check_constraints(&schema)?;
-        self.load_catalog_indexes(&schema)?;
+            if let Some(cached) = self.loaded_write_policies.get(&grant_key) {
+                cached.clone()
+            } else {
+                let loaded =
+                    self.load_catalog_policies_with_policy_inputs(principal_id, &schema, true)?;
+                self.loaded_write_policies.insert(grant_key, loaded.clone());
+                loaded
+            };
+        let checks = if let Some(checks) = self.loaded_checks.get(&table_id) {
+            checks.clone()
+        } else {
+            let loaded = self.load_catalog_check_constraints(&schema)?;
+            self.loaded_checks.insert(table_id, loaded.clone());
+            loaded
+        };
+        if !self.loaded_indexes.contains_key(&table_id) {
+            self.load_catalog_indexes(&schema)?;
+        }
+        // `scope` depends on the live `self.requested_scope`, which can
+        // change package-to-package under the same principal (independent of
+        // any RUNAS principal switch) -- it must always be recomputed fresh
+        // from the (possibly cached) grants, never cached itself.
         let scope = self.scope_from_grants(&grants);
         let context = AuthorizationContext {
             principal_id,
