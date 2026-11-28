@@ -4,6 +4,7 @@ mod admin_ddl;
 mod admin_discovery;
 mod admin_identity;
 mod admin_sql;
+mod autocommit;
 mod codec;
 mod metadata;
 mod response;
@@ -16,6 +17,7 @@ mod types;
 #[doc(hidden)]
 pub use response::fuzz_decode_bounded_response_json;
 pub(crate) use response::{ResponseValue, parse_bounded_json_value};
+pub use autocommit::{MAX_CONFLICT_ATTEMPTS, PersistentAutocommitConnection, retry_autocommit_conflict};
 pub use submission::{
     ReceiptFsyncTiming, read_package, write_start_receipt, write_start_receipt_timed,
 };

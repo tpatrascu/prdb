@@ -123,6 +123,7 @@ pub(super) fn gateway_service_listener_authenticates_control_admin_over_socket()
                             max_sql_index_probe_candidates:
                                 prdb_engine::query_abi::DEFAULT_SQL_INDEX_PROBE_CANDIDATES,
                             cleanup_timeout: Duration::from_millis(100),
+                            prewarm_pool_size: 4,
                         },
                     },
                     listener: GatewayServiceListenerConfig {

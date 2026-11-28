@@ -346,12 +346,15 @@ const LINEITEM_ROW_BYTES: u64 = 220;
 /// (`warehouses = size_gb / 0.1`, with warehouses only weakly related to
 /// row counts) undershot any requested size by roughly two orders of
 /// magnitude; this derives row counts directly from the target byte count.
-fn dataset_sizes(size_gb: f64) -> (usize, usize, usize) {
+fn dataset_sizes(size_gb: f64, oltp_threads: usize) -> (usize, usize, usize) {
     let target_bytes = (size_gb * 1024.0 * 1024.0 * 1024.0).round() as u64;
     let total_lineitems =
         (target_bytes / LINEITEM_ROW_BYTES).max(LINEITEMS_PER_ORDER as u64) as usize;
     let h_orders = (total_lineitems / LINEITEMS_PER_ORDER).max(100);
-    let warehouses = (h_orders / 500).max(1);
+    // At least one warehouse per OLTP thread, so tpcc_payment_update's
+    // per-thread round robin (`w_id = (tid % warehouses) + 1`) doesn't
+    // collapse every thread onto the same row regardless of --size-gb.
+    let warehouses = (h_orders / 500).max(1).max(oltp_threads.max(1));
     let items = (warehouses * 200).clamp(200, 50_000_000);
     (warehouses, items, h_orders)
 }
@@ -713,7 +716,7 @@ fn generate_and_load_data(
             .map_err(|_| "load worker pool closed unexpectedly".to_owned())
     };
     let result: Result<(), String> = (|| {
-        let (warehouses, items, h_orders) = dataset_sizes(cfg.size_gb);
+        let (warehouses, items, h_orders) = dataset_sizes(cfg.size_gb, cfg.oltp_threads);
         let lineitems_per_order = LINEITEMS_PER_ORDER;
         let total_lineitems = h_orders * lineitems_per_order;
         println!(
@@ -961,6 +964,9 @@ fn autocommit_result(
         Ok(AutocommitOutcome::Completed) => Ok(()),
         Ok(AutocommitOutcome::ResultLost) => Err("package result was lost".to_owned()),
         Ok(AutocommitOutcome::Failed) => Err("package failed".to_owned()),
+        Ok(AutocommitOutcome::Conflict) => {
+            Err("package failed: conflict (exhausted retries)".to_owned())
+        }
         Ok(AutocommitOutcome::Unknown) => Err("package outcome unknown".to_owned()),
         Err(e) => Err(e),
     }
@@ -1234,7 +1240,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("invalid --address {}: {e}", cfg.address))?;
 
     if cfg.workload == WorkloadMode::Mixed || cfg.workload == WorkloadMode::Tpcc {
-        let (warehouses, _, _) = dataset_sizes(cfg.size_gb);
+        let (warehouses, _, _) = dataset_sizes(cfg.size_gb, cfg.oltp_threads);
         for tid in 0..cfg.oltp_threads {
             let creds = oltp_creds.clone();
             let scope = oltp_scope.clone();
@@ -1274,6 +1280,7 @@ fn run() -> Result<(), String> {
                     .map(|(name, path)| (*name, fs::read(path).unwrap_or_default()))
                     .collect();
                 let mut idx = 0usize;
+                let mut persistent = None;
                 while !stop_c.load(Ordering::Relaxed) {
                     let (qname, sql) = &queries[idx % queries.len()];
                     idx += 1;
@@ -1291,6 +1298,7 @@ fn run() -> Result<(), String> {
                         &receipt_path,
                         &mut [],
                         60_000,
+                        &mut persistent,
                     );
                     let elapsed_us = t0.elapsed().as_micros() as u64;
                     let res = autocommit_result(outcome);
@@ -1351,6 +1359,7 @@ fn run() -> Result<(), String> {
                     .map(|(name, path)| (*name, fs::read(path).unwrap_or_default()))
                     .collect();
                 let mut idx = 0usize;
+                let mut persistent = None;
                 while !stop_c.load(Ordering::Relaxed) {
                     let (qname, sql) = &queries[idx % queries.len()];
                     idx += 1;
@@ -1368,6 +1377,7 @@ fn run() -> Result<(), String> {
                         &receipt_path,
                         &mut [],
                         600_000,
+                        &mut persistent,
                     );
                     let elapsed_us = t0.elapsed().as_micros() as u64;
                     let res = autocommit_result(outcome);
@@ -1431,6 +1441,7 @@ fn run() -> Result<(), String> {
                 .unwrap_or_default()
                 .as_micros() as u64;
             let mut next_key: u64 = 10_000_000_000u64 + (salt % 1_000_000_000);
+            let mut persistent = None;
             while !stop_c.load(Ordering::Relaxed) {
                 let mut sql = String::from("INSERT INTO h_orders VALUES ");
                 for row in 0..batch_rows {
@@ -1460,6 +1471,7 @@ fn run() -> Result<(), String> {
                     &receipt_path,
                     &mut [],
                     60_000,
+                    &mut persistent,
                 );
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 let (outcome, timing) = match outcome_and_timing {

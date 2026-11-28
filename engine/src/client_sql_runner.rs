@@ -7,44 +7,61 @@
 //! fork/exec/dynamic-linker overhead of spawning a fresh `prdb-client`
 //! process per request. `prdb-client`'s own interactive-SQL implementation
 //! keeps its separate, verbose version of this flow since it also prints
-//! result rows and progress to the terminal.
+//! result rows and progress to the terminal; both share the connection-reuse
+//! and conflict-retry primitives in `client_submit` (`PersistentAutocommitConnection`,
+//! `retry_autocommit_conflict`).
 
 use crate::client_protocol::{ClientCredentials, ClientV2PackageState};
 use crate::client_submit::{
-    ClientResultEvent, ClientSubmitError, InvocationStatus, StartedInvocation, SubmissionClient,
-    TerminalOutcome,
+    ClientResultEvent, ClientSubmitError, InvocationStatus, MAX_CONFLICT_ATTEMPTS,
+    PersistentAutocommitConnection, StartedInvocation, SubmissionClient, TerminalOutcome,
+    retry_autocommit_conflict,
 };
+use crate::credentials::TOKEN_SECRET_BYTES;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutocommitOutcome {
     Completed,
     ResultLost,
     Failed,
+    /// Aborted specifically due to an optimistic-concurrency write-write
+    /// conflict. `run_autocommit_sql`/`run_autocommit_sql_with_timing` retry
+    /// this outcome internally up to `MAX_CONFLICT_ATTEMPTS` times, so
+    /// callers normally only observe it if every attempt also conflicted.
+    Conflict,
     Unknown,
 }
 
 /// Coarse latency breakdown for one `run_autocommit_sql_with_timing` call,
 /// for benchmark instrumentation only -- phases are measured from the
 /// client's perspective and are not wired into any server-side metric.
+/// When a conflict is retried, every retried attempt's time is folded into
+/// `start_and_drain`, so the sum still reflects true end-to-end latency.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AutocommitTiming {
-    /// TCP connect + HELLO + AUTH handshake.
+    /// TCP connect + HELLO + AUTH handshake (only paid when a persistent
+    /// connection isn't reused).
     pub connect_and_auth: Duration,
-    /// PREPARE + parameter/SQL-text chunk upload(s) + SEAL.
+    /// PREPARE + parameter/SQL-text chunk upload(s) + SEAL, across every
+    /// attempt.
     pub upload_and_seal: Duration,
-    /// Local receipt write/fsync, the START round trip, and draining to the
-    /// terminal outcome (i.e. waiting for the server's durable commit).
+    /// Local receipt write/fsync, every START round trip, and draining to
+    /// the terminal outcome (i.e. waiting for the server's durable commit),
+    /// across every attempt including backoff sleeps.
     pub start_and_drain: Duration,
 }
 
-/// Connect, upload, start, and drain one autocommit SQL-text submission to
-/// its terminal outcome, discarding any result-row bytes. `receipt` is a
-/// scratch file path used for the client's own crash-recovery bookkeeping
-/// (see `SubmissionClient::start`); callers may reuse the same path across
-/// repeated calls.
+/// Connect-or-reuse, upload, start, and drain one autocommit SQL-text
+/// submission to its terminal outcome, discarding any result-row bytes.
+/// `receipt` is a scratch file path used for the client's own crash-recovery
+/// bookkeeping (see `SubmissionClient::start`); callers may reuse the same
+/// path across repeated calls. `persistent` holds an authenticated
+/// connection open across calls for the same principal instead of
+/// reconnecting every time; pass `&mut None` to always reconnect.
 pub fn run_autocommit_sql(
     address: SocketAddr,
     credentials: ClientCredentials,
@@ -54,6 +71,7 @@ pub fn run_autocommit_sql(
     receipt: &Path,
     parameters: &mut [u8],
     deadline_ms: u64,
+    persistent: &mut Option<PersistentAutocommitConnection>,
 ) -> Result<AutocommitOutcome, String> {
     run_autocommit_sql_with_timing(
         address,
@@ -64,6 +82,7 @@ pub fn run_autocommit_sql(
         receipt,
         parameters,
         deadline_ms,
+        persistent,
     )
     .map(|(outcome, _timing)| outcome)
 }
@@ -79,60 +98,105 @@ pub fn run_autocommit_sql_with_timing(
     receipt: &Path,
     parameters: &mut [u8],
     deadline_ms: u64,
+    persistent: &mut Option<PersistentAutocommitConnection>,
 ) -> Result<(AutocommitOutcome, AutocommitTiming), String> {
-    let mut timing = AutocommitTiming::default();
     let sql_data = crate::client_sql::encode_sql_batch_data(schema, sql)
         .map_err(|error| error.to_string())?;
     let io_timeout = Duration::from_millis(deadline_ms.max(10_000));
     let token_id = credentials.token_id;
-    let mut reconciliation_secret = credentials.token_secret;
-    let connect_started = Instant::now();
-    let mut client = SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
-        address,
-        token_id,
-        &mut credentials.token_secret,
-        io_timeout,
-    )
-    .map_err(|error| error.to_string())?;
-    timing.connect_and_auth = connect_started.elapsed();
-    let upload_started = Instant::now();
-    let invocation_id = client
-        .upload_sql_text_and_seal(requested_scope, parameters, &sql_data, deadline_ms)
-        .map_err(|error| error.to_string())?;
-    timing.upload_and_seal = upload_started.elapsed();
-    let start_started = Instant::now();
-    let result = match client.start(invocation_id, receipt) {
-        Ok(mut started) => drain_to_terminal(&mut started),
-        Err(ClientSubmitError::OutcomeUncertain(_)) => {
-            drop(client);
-            reconcile_uncertain_start(
-                address,
-                token_id,
-                &mut reconciliation_secret,
-                io_timeout,
-                invocation_id,
-                deadline_ms,
-            )
-        }
-        Err(error) => Err(error.to_string()),
+    // Preserve one copy of the secret for however many connect attempts this
+    // call ends up needing (initial connect, a stale-connection reconnect, an
+    // uncertain-outcome reconciliation connect, or more than one of those
+    // across retried attempts); each connect call zeroizes whatever buffer
+    // it's given, so every connect gets its own throwaway copy of this.
+    let master_secret: Zeroizing<[u8; TOKEN_SECRET_BYTES]> = Zeroizing::new(credentials.token_secret);
+    credentials.token_secret = [0u8; TOKEN_SECRET_BYTES];
+    let mut timing = AutocommitTiming::default();
+
+    // Reuse the held connection only if it's authenticated as the same
+    // principal this call needs.
+    let reused = match persistent.take() {
+        Some(held) if held.token_id == token_id => Some(held.client),
+        Some(_) | None => None,
     };
+    let mut was_reused = reused.is_some();
+    let connect_started = Instant::now();
+    let mut client = match reused {
+        Some(client) => client,
+        None => {
+            let mut secret_copy = *master_secret;
+            let client = SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
+                address, token_id, &mut secret_copy, io_timeout,
+            )
+            .map_err(|error| error.to_string())?;
+            client
+        }
+    };
+    timing.connect_and_auth = connect_started.elapsed();
+
+    let mut client_dropped = false;
+    let start_started = Instant::now();
+
+    let outcome_result = retry_autocommit_conflict(
+        MAX_CONFLICT_ATTEMPTS,
+        |_attempt_number| -> Result<AutocommitOutcome, String> {
+            let mut upload =
+                client.upload_sql_text_and_seal(requested_scope, parameters, &sql_data, deadline_ms);
+            if was_reused && matches!(upload, Err(ClientSubmitError::Io(_))) {
+                // The held connection went stale (e.g. an idle-timeout close
+                // between calls); drop it and retry once on a fresh one.
+                let mut secret_copy = *master_secret;
+                client = SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
+                    address, token_id, &mut secret_copy, io_timeout,
+                )
+                .map_err(|error| error.to_string())?;
+                was_reused = false;
+                upload =
+                    client.upload_sql_text_and_seal(requested_scope, parameters, &sql_data, deadline_ms);
+            }
+            let invocation_id = upload.map_err(|error| error.to_string())?;
+            match client.start(invocation_id, receipt) {
+                Ok(mut started) => drain_to_terminal(&mut started),
+                Err(ClientSubmitError::OutcomeUncertain(_)) => {
+                    client_dropped = true;
+                    reconcile_uncertain_start(
+                        address,
+                        token_id,
+                        &master_secret,
+                        io_timeout,
+                        invocation_id,
+                        deadline_ms,
+                    )
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        },
+        |outcome| matches!(outcome, AutocommitOutcome::Conflict),
+        |_attempt_number, _max_attempts| {},
+    );
     timing.start_and_drain = start_started.elapsed();
     parameters.fill(0);
-    result.map(|outcome| (outcome, timing))
+
+    if !client_dropped {
+        *persistent = Some(PersistentAutocommitConnection { token_id, client });
+    }
+
+    outcome_result.map(|outcome| (outcome, timing))
 }
 
 fn reconcile_uncertain_start(
     address: SocketAddr,
     token_id: [u8; 16],
-    token_secret: &mut [u8],
+    master_secret: &Zeroizing<[u8; TOKEN_SECRET_BYTES]>,
     io_timeout: Duration,
     invocation_id: [u8; 16],
     deadline_ms: u64,
 ) -> Result<AutocommitOutcome, String> {
+    let mut secret_copy = **master_secret;
     let mut status_client = SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
         address,
         token_id,
-        token_secret,
+        &mut secret_copy,
         io_timeout,
     )
     .map_err(|error| {
@@ -194,6 +258,9 @@ fn drain_to_terminal(started: &mut StartedInvocation<'_>) -> Result<AutocommitOu
             Some(ClientResultEvent::Terminal(terminal)) => {
                 return Ok(match terminal.outcome {
                     TerminalOutcome::Committed => AutocommitOutcome::Completed,
+                    TerminalOutcome::Aborted if terminal.reason_code == "conflict" => {
+                        AutocommitOutcome::Conflict
+                    }
                     TerminalOutcome::Aborted => AutocommitOutcome::Failed,
                     TerminalOutcome::Unknown => AutocommitOutcome::Unknown,
                 });

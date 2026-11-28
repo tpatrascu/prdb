@@ -964,6 +964,7 @@ pub fn run_sandboxed_v3_sql_error_fixture(
             max_sql_index_probe_candidates:
                 prdb_engine::query_abi::DEFAULT_SQL_INDEX_PROBE_CANDIDATES,
             cleanup_timeout: Duration::from_secs(2),
+            prewarm_pool_size: 4,
         },
     };
     let (accepted, mut invocation, mut executor) = client.handle_start_request_with_executor(

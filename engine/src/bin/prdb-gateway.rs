@@ -30,6 +30,7 @@ fn main() {
              --auth-failures-per-ip COUNT         default 10 per minute\n\
              --idle-timeout-ms DURATION          default 30000\n\
              --pre-auth-timeout-ms DURATION      default 10000\n\
+             --accept-poll-interval-ms DURATION  default 10\n\
              --max-total-result-bytes N          default 67108864\n\
              --allow-plaintext-non-loopback      explicit plaintext bind opt-in"
         );
@@ -54,6 +55,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut auth_failures_per_ip_per_minute = 10usize;
     let mut idle_timeout = Duration::from_secs(30);
     let mut pre_auth_timeout = Duration::from_secs(10);
+    let mut accept_poll_interval = None::<Duration>;
     let mut max_total_result_bytes = prdb_engine::query_abi::MAX_TOTAL_RESULT_BYTES;
     let mut allow_non_loopback_plaintext = false;
     let mut arguments = std::env::args().skip(1);
@@ -100,6 +102,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--pre-auth-timeout-ms" => {
                 pre_auth_timeout =
                     Duration::from_millis(value(&mut arguments, "--pre-auth-timeout-ms")?.parse()?);
+            }
+            "--accept-poll-interval-ms" => {
+                accept_poll_interval = Some(Duration::from_millis(
+                    value(&mut arguments, "--accept-poll-interval-ms")?.parse()?,
+                ));
             }
             "--max-total-result-bytes" => {
                 max_total_result_bytes =
@@ -153,6 +160,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             idle_timeout,
             pre_auth_timeout,
             max_total_result_bytes,
+            accept_poll_interval: accept_poll_interval
+                .unwrap_or(GatewayRuntimeConfig::default().accept_poll_interval),
             ..GatewayRuntimeConfig::default()
         },
         move || connector.connect(),

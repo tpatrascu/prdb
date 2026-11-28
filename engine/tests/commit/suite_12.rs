@@ -565,6 +565,7 @@ pub(super) fn admin_cancellation_sync_failure_quarantines_until_reopen()
                     max_sql_index_probe_candidates:
                         prdb_engine::query_abi::DEFAULT_SQL_INDEX_PROBE_CANDIDATES,
                     cleanup_timeout: Duration::from_millis(100),
+                    prewarm_pool_size: 4,
                 },
             },
             listener: prdb_engine::supervisor_ipc::GatewayServiceListenerConfig {

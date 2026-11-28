@@ -39,6 +39,10 @@ pub struct ExecutorLaunchConfig {
     /// Host-level ceiling for per-statement SQL index-probe candidates.
     pub max_sql_index_probe_candidates: u32,
     pub cleanup_timeout: Duration,
+    /// Target number of standby `prdb-executor`/optimizer process pairs kept
+    /// warm per `PrewarmedPoolKey`, to avoid fork/exec+cgroup+Landlock setup
+    /// on the invocation hot path. Zero disables prewarming entirely.
+    pub prewarm_pool_size: usize,
 }
 
 impl ExecutorLaunchConfig {
@@ -1290,19 +1294,8 @@ static PREWARMED_POOLS: OnceLock<Mutex<HashMap<PrewarmedPoolKey, Arc<Mutex<PoolQ
     OnceLock::new();
 static POOL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn configured_prewarm_pool_size() -> usize {
-    static SIZE: OnceLock<usize> = OnceLock::new();
-    *SIZE.get_or_init(|| {
-        std::env::var("PRDB_PREWARM_POOL_SIZE")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4)
-            .min(64)
-    })
-}
-
 fn should_use_prewarmed_pool(config: &ExecutorLaunchConfig) -> bool {
-    configured_prewarm_pool_size() > 0
+    config.prewarm_pool_size > 0
         && config
             .executor_path
             .file_name()
@@ -1323,7 +1316,7 @@ fn pool_queue_for(key: &PrewarmedPoolKey) -> Arc<Mutex<PoolQueueState>> {
 }
 
 fn trigger_pool_replenish(key: &PrewarmedPoolKey, config: &ExecutorLaunchConfig) {
-    let target = configured_prewarm_pool_size();
+    let target = config.prewarm_pool_size.min(64);
     if target == 0 {
         return;
     }
@@ -1754,6 +1747,7 @@ mod tests {
             max_total_result_bytes: 100,
             max_sql_index_probe_candidates: 256,
             cleanup_timeout: std::time::Duration::ZERO,
+            prewarm_pool_size: 4,
         };
         let mut profile = crate::workload_profile::WorkloadProfileLimits::small_analytical();
         profile.max_total_result_bytes = 200;

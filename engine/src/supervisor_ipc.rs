@@ -279,6 +279,10 @@ pub enum GatewayAbortReason {
     Deadline,
     ResourceLimit,
     InternalError,
+    /// An optimistic-concurrency write-write conflict (`CommitError::Conflict`),
+    /// distinct from a generic `QueryError` so clients can safely retry just
+    /// this reason without risking masking unrelated bugs.
+    Conflict,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -381,6 +385,7 @@ pub fn finalize_gateway_invocation_and_send_terminal<'db, W: Write>(
                 GatewayAbortReason::Deadline => "deadline",
                 GatewayAbortReason::ResourceLimit => "resource_limit",
                 GatewayAbortReason::InternalError => "internal_error",
+                GatewayAbortReason::Conflict => "conflict",
             },
         ),
     };
@@ -580,6 +585,9 @@ fn gateway_abort_reason_for_observation(
         crate::storage_manager::SupervisorInvocationError::Deadline(_) => {
             GatewayAbortReason::Deadline
         }
+        crate::storage_manager::SupervisorInvocationError::Transaction(
+            crate::transaction::TransactionError::Commit(crate::commit::CommitError::Conflict),
+        ) => GatewayAbortReason::Conflict,
         crate::storage_manager::SupervisorInvocationError::Transaction(_) => {
             GatewayAbortReason::QueryError
         }
@@ -616,6 +624,7 @@ fn gateway_abort_reason_code(reason: GatewayAbortReason) -> &'static str {
         GatewayAbortReason::Deadline => "deadline",
         GatewayAbortReason::ResourceLimit => "resource_limit",
         GatewayAbortReason::InternalError => "internal_error",
+        GatewayAbortReason::Conflict => "conflict",
     }
 }
 
@@ -2323,6 +2332,7 @@ mod worker_result_event_tests {
                 max_sql_index_probe_candidates:
                     crate::query_abi::DEFAULT_SQL_INDEX_PROBE_CANDIDATES,
                 cleanup_timeout: Duration::from_millis(10),
+                prewarm_pool_size: 4,
             },
         };
         let small = crate::workload_profile::WorkloadProfileLimits::small_operational();
@@ -2552,6 +2562,7 @@ mod worker_result_event_tests {
                     max_sql_index_probe_candidates:
                         crate::query_abi::DEFAULT_SQL_INDEX_PROBE_CANDIDATES,
                     cleanup_timeout: Duration::from_millis(100),
+                    prewarm_pool_size: 4,
                 },
             },
             listener: super::GatewayServiceListenerConfig {
@@ -2691,6 +2702,7 @@ mod worker_result_event_tests {
                     max_sql_index_probe_candidates:
                         crate::query_abi::DEFAULT_SQL_INDEX_PROBE_CANDIDATES,
                     cleanup_timeout: Duration::from_millis(100),
+                    prewarm_pool_size: 4,
                 },
             },
             listener: super::GatewayServiceListenerConfig {

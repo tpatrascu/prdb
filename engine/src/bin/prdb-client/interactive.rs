@@ -5,7 +5,8 @@ use prdb_engine::client_sql::{
     MAX_SQL_PARAMETER_BYTES, encode_parameter_file, read_sql_input, validate_schema_name,
 };
 use prdb_engine::client_submit::{
-    ClientResultEvent, InvocationStatus, SubmissionClient, TerminalOutcome,
+    ClientResultEvent, InvocationStatus, MAX_CONFLICT_ATTEMPTS, PersistentAutocommitConnection,
+    SubmissionClient, TerminalOutcome, retry_autocommit_conflict,
 };
 use prdb_engine::interactive_sql::{InteractiveStatement, parse_interactive_sql};
 use std::collections::HashMap;
@@ -33,23 +34,21 @@ pub(super) struct InteractiveExecutionSettings {
     pub(super) repository_profile: bool,
 }
 
-/// An authenticated connection held open across consecutive autocommit
-/// statements in one session, keyed by which principal it's authenticated
-/// as. Only autocommit `Query`/`RunAs` statements reuse this -- it amortizes
-/// the TCP connect + HELLO + AUTH round trips (the dominant cost for a
-/// single small INSERT) across a sequence of statements issued by the same
-/// user, instead of paying that setup cost on every statement. BEGIN/COMMIT/
-/// ROLLBACK keep reconnecting each time: those are infrequent control
-/// statements with their own uncertain-outcome reconciliation semantics, and
-/// are not worth the added complexity/risk of connection reuse. Never reused
-/// across a credential change (e.g. a RunAs statement for a different
-/// principal) -- the wire protocol authenticates the whole connection to one
-/// principal, so reusing it for a different principal's statement would
-/// authorize that statement under the wrong identity.
-pub(super) struct PersistentAutocommitConnection {
-    token_id: [u8; 16],
-    client: SubmissionClient,
-}
+// `PersistentAutocommitConnection` (connection reuse across consecutive
+// autocommit statements) and `retry_autocommit_conflict` (OCC-conflict
+// retry with backoff) are shared with `prdb-bench`'s `client_sql_runner` via
+// `prdb_engine::client_submit`, so there is exactly one implementation of
+// each. Only autocommit `Query`/`RunAs` statements reuse a connection -- it
+// amortizes the TCP connect + HELLO + AUTH round trips (the dominant cost
+// for a single small INSERT) across a sequence of statements issued by the
+// same user, instead of paying that setup cost on every statement.
+// BEGIN/COMMIT/ROLLBACK keep reconnecting each time: those are infrequent
+// control statements with their own uncertain-outcome reconciliation
+// semantics, and are not worth the added complexity/risk of connection
+// reuse. Never reused across a credential change (e.g. a RunAs statement
+// for a different principal) -- the wire protocol authenticates the whole
+// connection to one principal, so reusing it for a different principal's
+// statement would authorize that statement under the wrong identity.
 
 pub(super) fn interactive_sql(
     address: SocketAddr,
@@ -498,7 +497,10 @@ pub(super) fn execute_interactive_package(
             InteractivePackageTerminal::Completed { result_lost: true } => Err(format!(
                 "package {package_id:02x?} completed but its result was lost"
             )),
-            InteractivePackageTerminal::Failed => {
+            // Explicit-transaction packages carry no reason code (see
+            // `InteractivePackageTerminal::Conflict`'s doc comment), so this
+            // arm is unreachable in practice; handled for exhaustiveness.
+            InteractivePackageTerminal::Failed | InteractivePackageTerminal::Conflict => {
                 *abort_only = true;
                 Err(format!(
                     "package {package_id:02x?} failed; transaction is abort-only"
@@ -596,7 +598,7 @@ pub(super) fn stream_autocommit_interactive_package(
             Some(_) => None,
             None => None,
         };
-        let was_reused = reused.is_some();
+        let mut was_reused = reused.is_some();
         let mut client = match reused {
             Some(client) => client,
             None => connect_interactive_client_with_timeout(
@@ -608,104 +610,137 @@ pub(super) fn stream_autocommit_interactive_package(
             )
             .map_err(|error| error.to_string())?,
         };
-        let mut upload = client.upload_sql_text_and_seal(requested_scope, parameters, sql_data, deadline_ms);
-        if was_reused && matches!(upload, Err(prdb_engine::client_submit::ClientSubmitError::Io(_))) {
-            // The held connection went stale (e.g. an idle-timeout close
-            // between statements); drop it and retry once on a fresh one.
-            client = connect_interactive_client_with_timeout(
-                address,
-                token_id,
-                &mut credentials.token_secret,
-                repository_profile,
-                io_timeout,
-            )
-            .map_err(|error| error.to_string())?;
-            upload = client.upload_sql_text_and_seal(requested_scope, parameters, sql_data, deadline_ms);
-        }
-        let invocation_id = upload.map_err(|error| error.to_string())?;
-        match client.start(invocation_id, receipt) {
-            Ok(mut started) => {
-                eprintln!("results are provisional until this package commits");
-                let outcome = stream_interactive_events(&mut started);
-                drop(started);
-                match outcome? {
-                    InteractivePackageTerminal::Completed { result_lost: false } => {
-                        *persistent = Some(PersistentAutocommitConnection { token_id, client });
-                        Ok(())
-                    }
-                    InteractivePackageTerminal::Completed { result_lost: true } => {
-                        *persistent = Some(PersistentAutocommitConnection { token_id, client });
-                        Err(format!(
-                            "invocation {} completed but its result was lost",
-                            lower_hex(&invocation_id)
-                        ))
-                    }
-                    InteractivePackageTerminal::Failed => {
-                        *persistent = Some(PersistentAutocommitConnection { token_id, client });
-                        Err(format!(
-                            "invocation {} did not commit",
-                            lower_hex(&invocation_id)
-                        ))
-                    }
-                    InteractivePackageTerminal::Unknown => Err(format!(
-                        "invocation {} outcome is unknown",
-                        lower_hex(&invocation_id)
-                    )),
-                }
-            }
-            Err(prdb_engine::client_submit::ClientSubmitError::OutcomeUncertain(_)) => {
-                drop(client);
-                let mut status_client = connect_interactive_client(
-                    address,
-                    token_id,
-                    &mut reconciliation_secret[..],
-                    repository_profile,
-                )
-                .map_err(|error| {
-                    format!(
-                        "START outcome is uncertain for invocation {}; status lookup failed ({error})",
-                        lower_hex(&invocation_id)
+
+        let mut client_dropped = false;
+        let mut last_invocation_id = None::<[u8; 16]>;
+
+        // Each attempt uploads+seals a fresh invocation and drains it to a
+        // terminal outcome; on a reported OCC conflict (reason_code
+        // "conflict") this retries with backoff instead of failing the
+        // statement outright, since a TPC-C-style hot row is expected to be
+        // contended and clients are expected to retry.
+        let terminal_result: Result<InteractivePackageTerminal, String> = retry_autocommit_conflict(
+            MAX_CONFLICT_ATTEMPTS,
+            |_attempt| -> Result<InteractivePackageTerminal, String> {
+                let mut upload = client.upload_sql_text_and_seal(
+                    requested_scope,
+                    parameters,
+                    sql_data,
+                    deadline_ms,
+                );
+                if was_reused
+                    && matches!(upload, Err(prdb_engine::client_submit::ClientSubmitError::Io(_)))
+                {
+                    // The held connection went stale (e.g. an idle-timeout
+                    // close between statements); drop it and retry once on
+                    // a fresh one.
+                    client = connect_interactive_client_with_timeout(
+                        address,
+                        token_id,
+                        &mut credentials.token_secret,
+                        repository_profile,
+                        io_timeout,
                     )
-                })?;
-                let deadline = Instant::now() + Duration::from_millis(deadline_ms);
-                loop {
-                    match status_client
-                        .status(invocation_id)
-                        .map_err(|error| error.to_string())?
-                    {
-                        InvocationStatus::Committed => {
-                            return Err(format!(
-                                "invocation {} committed, but its result was lost after an uncertain START reply",
+                    .map_err(|error| error.to_string())?;
+                    was_reused = false;
+                    upload = client.upload_sql_text_and_seal(
+                        requested_scope,
+                        parameters,
+                        sql_data,
+                        deadline_ms,
+                    );
+                }
+                let invocation_id = upload.map_err(|error| error.to_string())?;
+                last_invocation_id = Some(invocation_id);
+                match client.start(invocation_id, receipt) {
+                    Ok(mut started) => {
+                        eprintln!("results are provisional until this package commits");
+                        stream_interactive_events(&mut started)
+                    }
+                    Err(prdb_engine::client_submit::ClientSubmitError::OutcomeUncertain(_)) => {
+                        client_dropped = true;
+                        let mut status_client = connect_interactive_client(
+                            address,
+                            token_id,
+                            &mut reconciliation_secret[..],
+                            repository_profile,
+                        )
+                        .map_err(|error| {
+                            format!(
+                                "START outcome is uncertain for invocation {}; status lookup failed ({error})",
                                 lower_hex(&invocation_id)
-                            ));
-                        }
-                        InvocationStatus::Aborted => {
-                            return Err(format!(
-                                "invocation {} aborted after an uncertain START reply",
-                                lower_hex(&invocation_id)
-                            ));
-                        }
-                        InvocationStatus::Unknown | InvocationStatus::Expired => {
-                            return Err(format!(
-                                "invocation {} has no retained outcome after an uncertain START reply",
-                                lower_hex(&invocation_id)
-                            ));
-                        }
-                        InvocationStatus::Prepared
-                        | InvocationStatus::Active
-                        | InvocationStatus::Committing => {
-                            if Instant::now() >= deadline {
-                                return Err(format!(
-                                    "invocation {} remains active after an uncertain START reply; query status before continuing",
-                                    lower_hex(&invocation_id)
-                                ));
+                            )
+                        })?;
+                        let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+                        loop {
+                            match status_client
+                                .status(invocation_id)
+                                .map_err(|error| error.to_string())?
+                            {
+                                InvocationStatus::Committed => {
+                                    return Err(format!(
+                                        "invocation {} committed, but its result was lost after an uncertain START reply",
+                                        lower_hex(&invocation_id)
+                                    ));
+                                }
+                                InvocationStatus::Aborted => {
+                                    return Err(format!(
+                                        "invocation {} aborted after an uncertain START reply",
+                                        lower_hex(&invocation_id)
+                                    ));
+                                }
+                                InvocationStatus::Unknown | InvocationStatus::Expired => {
+                                    return Err(format!(
+                                        "invocation {} has no retained outcome after an uncertain START reply",
+                                        lower_hex(&invocation_id)
+                                    ));
+                                }
+                                InvocationStatus::Prepared
+                                | InvocationStatus::Active
+                                | InvocationStatus::Committing => {
+                                    if Instant::now() >= deadline {
+                                        return Err(format!(
+                                            "invocation {} remains active after an uncertain START reply; query status before continuing",
+                                            lower_hex(&invocation_id)
+                                        ));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
                             }
-                            std::thread::sleep(Duration::from_millis(25));
                         }
                     }
+                    Err(error) => Err(error.to_string()),
                 }
-            }
-            Err(error) => Err(error.to_string()),
+            },
+            |terminal| matches!(terminal, InteractivePackageTerminal::Conflict),
+            |attempt, max_attempts| {
+                eprintln!("conflict detected, retrying (attempt {attempt}/{max_attempts})...");
+            },
+        );
+
+        if !client_dropped {
+            *persistent = Some(PersistentAutocommitConnection { token_id, client });
+        }
+
+        let invocation_id = last_invocation_id.unwrap_or([0u8; 16]);
+        match terminal_result? {
+            InteractivePackageTerminal::Completed { result_lost: false } => Ok(()),
+            InteractivePackageTerminal::Completed { result_lost: true } => Err(format!(
+                "invocation {} completed but its result was lost",
+                lower_hex(&invocation_id)
+            )),
+            InteractivePackageTerminal::Failed => Err(format!(
+                "invocation {} did not commit",
+                lower_hex(&invocation_id)
+            )),
+            InteractivePackageTerminal::Conflict => Err(format!(
+                "invocation {} did not commit: conflict (exhausted retries)",
+                lower_hex(&invocation_id)
+            )),
+            InteractivePackageTerminal::Unknown => Err(format!(
+                "invocation {} outcome is unknown",
+                lower_hex(&invocation_id)
+            )),
         }
     })();
     parameters.fill(0);
@@ -763,6 +798,12 @@ pub(super) fn reconcile_interactive_package(
 pub(super) enum InteractivePackageTerminal {
     Completed { result_lost: bool },
     Failed,
+    /// Aborted specifically due to an optimistic-concurrency write-write
+    /// conflict (reason_code "conflict"). Only ever produced from a
+    /// `ClientResultEvent::Terminal` event (autocommit statements); explicit
+    /// transactions' `PackageTerminal` events carry no reason code and so
+    /// never produce this variant.
+    Conflict,
     Unknown,
 }
 
@@ -813,6 +854,9 @@ pub(super) fn stream_interactive_events(
                 return match terminal.outcome {
                     TerminalOutcome::Committed => {
                         Ok(InteractivePackageTerminal::Completed { result_lost: false })
+                    }
+                    TerminalOutcome::Aborted if terminal.reason_code == "conflict" => {
+                        Ok(InteractivePackageTerminal::Conflict)
                     }
                     TerminalOutcome::Aborted => Ok(InteractivePackageTerminal::Failed),
                     TerminalOutcome::Unknown => Ok(InteractivePackageTerminal::Unknown),

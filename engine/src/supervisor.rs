@@ -2478,6 +2478,7 @@ mod tests {
             max_total_result_bytes: crate::query_abi::MAX_TOTAL_RESULT_BYTES,
             max_sql_index_probe_candidates: crate::query_abi::DEFAULT_SQL_INDEX_PROBE_CANDIDATES,
             cleanup_timeout: std::time::Duration::from_millis(100),
+            prewarm_pool_size: 4,
         };
 
         let result = crate::executor_launcher::start_and_launch_executor(

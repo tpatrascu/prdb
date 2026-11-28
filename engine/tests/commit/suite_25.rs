@@ -2921,6 +2921,7 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
                 prdb_engine::query_abi::DEFAULT_SQL_INDEX_PROBE_CANDIDATES
             },
             cleanup_timeout: Duration::from_secs(2),
+            prewarm_pool_size: 4,
         },
     };
     if let Some(spill_disk_full) = spill_disk_full.as_ref() {

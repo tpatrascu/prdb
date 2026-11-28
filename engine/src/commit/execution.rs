@@ -396,23 +396,32 @@ pub(super) fn commit_storage_changes_inner_unchecked(
         }
     }
     if conflict {
-        transaction.abort().map_err(storage_error)?;
-        record_aborted_outcome(database, invocation_id, principal_id, retention_deadline_us)?;
-        return Err(CommitError::Conflict);
+        return match commit_aborted_outcome_in_open_transaction(
+            database,
+            transaction,
+            invocation_id,
+            principal_id,
+            retention_deadline_us,
+        ) {
+            Ok(()) => Err(CommitError::Conflict),
+            Err(error) => Err(error),
+        };
     }
 
     if let Some(plan) = index_ddl_plan {
         match validate_index_ddl_snapshot(&transaction, plan) {
             Ok(()) => {}
             Err(CommitError::Conflict) => {
-                transaction.abort().map_err(storage_error)?;
-                record_aborted_outcome(
+                return match commit_aborted_outcome_in_open_transaction(
                     database,
+                    transaction,
                     invocation_id,
                     principal_id,
                     retention_deadline_us,
-                )?;
-                return Err(CommitError::Conflict);
+                ) {
+                    Ok(()) => Err(CommitError::Conflict),
+                    Err(error) => Err(error),
+                };
             }
             Err(
                 error @ (CommitError::InvalidRow
@@ -1579,6 +1588,51 @@ pub(super) fn commit_storage_changes_inner_unchecked(
         return Err(storage_error(error));
     }
     Ok(next_sequence)
+}
+
+/// Persist an `Aborted` outcome for `invocation_id` by writing into and
+/// committing the already-open `transaction`, instead of aborting it and
+/// opening an independent write transaction afterward (`record_aborted_outcome`)
+/// -- this halves the lock-hold/fsync cost of every conflicting commit,
+/// since the caller's OCC conflict check already ran inside this same
+/// transaction without writing anything, so it is safe to still durably
+/// commit an `Aborted` marker through it. Only used for the two conflict
+/// branches reachable before any row/index data is staged (the row-version
+/// check and the index-DDL-snapshot check); every other abort path still
+/// uses `record_aborted_outcome`, since by the time those run the
+/// transaction may already have staged writes that must not be committed.
+fn commit_aborted_outcome_in_open_transaction(
+    database: &Database,
+    transaction: redb::WriteTransaction,
+    invocation_id: [u8; 16],
+    principal_id: [u8; 16],
+    retention_deadline_us: i64,
+) -> Result<(), CommitError> {
+    let result = (|| {
+        let outcome = InvocationOutcome {
+            status: OutcomeStatus::Aborted,
+            invocation_id,
+            principal_id,
+            commit_sequence: 0,
+            retention_deadline_us,
+        }
+        .encode()
+        .map_err(|_| CommitError::InvalidWrite)?;
+        {
+            let mut table = transaction.open_table(OUTCOMES).map_err(storage_error)?;
+            table
+                .insert(&invocation_id[..], &outcome[..])
+                .map_err(storage_error)?;
+        }
+        match transaction.commit() {
+            Ok(()) => Ok(()),
+            Err(error) => Err(storage_error(error)),
+        }
+    })();
+    if matches!(&result, Err(CommitError::Storage(_))) {
+        crate::storage_manager::mark_database_uncertain(database);
+    }
+    result
 }
 
 pub(crate) fn record_aborted_outcome(

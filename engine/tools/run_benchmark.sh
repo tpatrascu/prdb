@@ -4,6 +4,45 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
+# Sniff the sizing-relevant flags prdb-bench will receive (without consuming
+# them -- they are still forwarded to prdb-bench verbatim via "$@" below), so
+# the supervisor/gateway launch flags can be sized for the actual workload
+# instead of using fixed literals regardless of --size-gb/concurrency.
+BENCH_SIZE_GB="5.0"
+BENCH_OLTP_THREADS="4"
+BENCH_OLAP_THREADS="2"
+bench_args=("$@")
+for ((i = 0; i < ${#bench_args[@]}; i++)); do
+    case "${bench_args[$i]}" in
+        --size-gb) BENCH_SIZE_GB="${bench_args[$((i + 1))]:-$BENCH_SIZE_GB}" ;;
+        --oltp-threads) BENCH_OLTP_THREADS="${bench_args[$((i + 1))]:-$BENCH_OLTP_THREADS}" ;;
+        --olap-threads) BENCH_OLAP_THREADS="${bench_args[$((i + 1))]:-$BENCH_OLAP_THREADS}" ;;
+    esac
+done
+BENCH_CONCURRENCY=$((BENCH_OLTP_THREADS + BENCH_OLAP_THREADS))
+
+# Illustrative starting formulas -- tune against real runs, not exact science.
+PREWARM_POOL_SIZE=$((BENCH_CONCURRENCY + 2))
+if [ "$PREWARM_POOL_SIZE" -gt 64 ]; then PREWARM_POOL_SIZE=64; fi
+
+CPU_QUOTA_US=$((BENCH_CONCURRENCY * 150000))
+if [ "$CPU_QUOTA_US" -lt 800000 ]; then CPU_QUOTA_US=800000; fi
+
+MAX_ACTIVE=$((BENCH_CONCURRENCY * 8))
+if [ "$MAX_ACTIVE" -lt 128 ]; then MAX_ACTIVE=128; fi
+
+MEMORY_MAX_BYTES=$(awk -v size_gb="$BENCH_SIZE_GB" -v concurrency="$BENCH_CONCURRENCY" 'BEGIN {
+    base = 8589934592;
+    scaled = size_gb * 2 * 1073741824 + concurrency * 268435456;
+    printf "%d\n", (scaled > base) ? scaled : base;
+}')
+
+# Both procs poll for new connections with a hand-rolled sleep loop instead of
+# blocking accept(); a low interval keeps that poll from adding a per-query
+# latency tax. The supervisor's own default (50ms) is far higher than the
+# gateway's (10ms), so it dominates unless lowered explicitly.
+ACCEPT_POLL_INTERVAL_MS="1"
+
 BENCH_ROOT="${PRDB_BENCH_ROOT:-$HOME/tmp/prdb-bench}"
 RUN_DIR="$BENCH_ROOT/runs/r$(date +%s)"
 mkdir -p "$BENCH_ROOT/t" "$RUN_DIR/spill" "$RUN_DIR/logs" "$RUN_DIR/queries" "$RUN_DIR/sdk-repo"
@@ -87,13 +126,15 @@ systemd-run --user --pipe --collect \
         --max-invocation-scan-work 5000000000 \
         --max-principal-reservations 256 \
         --max-pending-submissions 256 \
-        --max-active-invocations 128 \
-        --max-active-per-principal 128 \
+        --max-active-invocations "$MAX_ACTIVE" \
+        --max-active-per-principal "$MAX_ACTIVE" \
         --max-storage-active-snapshots 128 \
-        --cpu-quota-us 800000 \
+        --cpu-quota-us "$CPU_QUOTA_US" \
         --cpu-period-us 100000 \
-        --memory-max-bytes 8589934592 \
-        --max-processes 256 &
+        --memory-max-bytes "$MEMORY_MAX_BYTES" \
+        --max-processes 256 \
+        --prewarm-pool-size "$PREWARM_POOL_SIZE" \
+        --accept-poll-interval-ms "$ACCEPT_POLL_INTERVAL_MS" &
 SUP_PID=$!
 
 for _ in $(seq 1 30); do
@@ -111,6 +152,7 @@ echo "Starting prdb-gateway on $GW_ADDR..."
     --workers 64 \
     --queue-capacity 256 \
     --idle-timeout-ms 600000 \
+    --accept-poll-interval-ms "$ACCEPT_POLL_INTERVAL_MS" \
     --max-total-result-bytes 2147483648 &
 GW_PID=$!
 sleep 1

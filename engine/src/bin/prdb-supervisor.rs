@@ -77,6 +77,8 @@ mod service {
         cpu_period_us: Option<u64>,
         memory_max_bytes: Option<u64>,
         max_processes: Option<u64>,
+        prewarm_pool_size: Option<usize>,
+        accept_poll_interval_ms: Option<u64>,
     }
 
     pub fn main() {
@@ -127,6 +129,8 @@ mod service {
              --cpu-quota-us N --cpu-period-us N --memory-max-bytes N --max-processes N\n\
              [--analytical-cpu-quota-us N --analytical-cpu-period-us N\n\
              --analytical-memory-max-bytes N --analytical-max-processes N]\n\
+             [--prewarm-pool-size N] (default 4, or $PRDB_PREWARM_POOL_SIZE; maximum 64)\n\
+             [--accept-poll-interval-ms N] (default 50)\n\
              --runtime-read-only PATH (repeatable)"
         );
     }
@@ -197,6 +201,17 @@ mod service {
                 "--max-processes",
             )?,
         };
+        let prewarm_pool_size = options
+            .prewarm_pool_size
+            .unwrap_or_else(|| {
+                std::env::var("PRDB_PREWARM_POOL_SIZE")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(4)
+            })
+            .min(64);
+        let accept_poll_interval =
+            Duration::from_millis(options.accept_poll_interval_ms.unwrap_or(50));
         if options.runtime_read_execute.is_empty() {
             return Err("at least one --runtime-read-execute path is required".into());
         }
@@ -279,13 +294,14 @@ mod service {
                     max_total_result_bytes,
                     max_sql_index_probe_candidates,
                     cleanup_timeout: Duration::from_secs(2),
+                    prewarm_pool_size,
                 },
             },
             listener: GatewayServiceListenerConfig {
                 expected_gateway_uid: gateway_uid,
                 max_connections: 128,
                 idle_timeout: Duration::from_secs(30),
-                accept_poll_interval: Duration::from_millis(50),
+                accept_poll_interval,
                 outcome_maintenance_interval: Duration::from_secs(60),
                 outcome_maintenance_batch: prdb_engine::outcome::MAX_OUTCOME_PRUNE_BATCH,
                 statistics_maintenance_interval: Duration::from_secs(900),
@@ -516,6 +532,10 @@ mod service {
                 "--cpu-period-us" => set!(cpu_period_us, value.parse::<u64>()?),
                 "--memory-max-bytes" => set!(memory_max_bytes, value.parse::<u64>()?),
                 "--max-processes" => set!(max_processes, value.parse::<u64>()?),
+                "--prewarm-pool-size" => set!(prewarm_pool_size, value.parse::<usize>()?),
+                "--accept-poll-interval-ms" => {
+                    set!(accept_poll_interval_ms, value.parse::<u64>()?)
+                }
                 _ => return Err(format!("unknown option {flag}").into()),
             }
         }
