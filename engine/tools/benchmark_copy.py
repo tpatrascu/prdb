@@ -117,6 +117,22 @@ def service_metrics(unit):
     return dict(line.split("=", 1) for line in output.splitlines())
 
 
+def wait_for_gateway(name, port):
+    socket_path = Path(f"/run/user/{os.getuid()}/prdb/{name}/supervisor.sock")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if socket_path.is_socket():
+            try:
+                for listener in (port, port + 1):
+                    with socket.create_connection(("127.0.0.1", listener), timeout=0.1):
+                        pass
+                return
+            except OSError:
+                pass
+        time.sleep(0.05)
+    raise RuntimeError("supervisor socket and both gateway listeners did not become ready")
+
+
 def digests(paths):
     hashes = {}
     for path in paths:
@@ -170,15 +186,7 @@ def trial(root, output, size, batch, loaders, runtime, artifacts, hashes):
             port_arg = f"127.0.0.1:{port}"
             bench = state / "bin/prdb-bench"
             run_dir = state / "bench-run"
-            # Wait for the gateway to listen before starting provisioning.
-            for attempt in range(100):
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                        break
-                except OSError:
-                    if attempt == 99:
-                        raise
-                    time.sleep(0.05)
+            wait_for_gateway(name, port)
             run = subprocess.run([
                 bench, "provision", "--address", port_arg,
                 "--admin-credentials", state / "admin.credentials",
@@ -240,6 +248,8 @@ def trial(root, output, size, batch, loaders, runtime, artifacts, hashes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screen-only", action="store_true")
+    parser.add_argument("--resume", type=Path, metavar="RESULTS_DIR",
+                        help="reuse finished COPY measurements from an earlier run")
     args = parser.parse_args()
     root = Path.home() / "tmp/prdb-tests"
     short_tmp = Path.home() / "t"
@@ -250,18 +260,38 @@ def main():
         parser.error(f"{short_tmp} must point to {root / 't'}")
     os.environ["TMPDIR"] = str(short_tmp)
     os.environ["PRDB_TEST_ROOT"] = str(root)
-    output = root / "copy-results" / str(time.time_ns() // 10**9)
-    output.mkdir(parents=True, mode=0o700)
+    if args.resume:
+        output = args.resume.resolve()
+        if output.parent != (root / "copy-results").resolve() or not output.name.isdigit():
+            parser.error("--resume must point to a run under ~/tmp/prdb-tests/copy-results")
+    else:
+        output = root / "copy-results" / str(time.time_ns() // 10**9)
+        output.mkdir(parents=True, mode=0o700)
     print(f"Results directory: {output}", flush=True)
     executables = sorted(path for path in (REPO / "target/release").glob("prdb-*")
                          if path.is_file() and path.suffix != ".d")
     artifacts = [*executables, SDK]
     hashes = digests(artifacts)
-    (output / "artifacts.json").write_text(json.dumps(hashes, indent=2) + "\n")
+    manifest = output / "artifacts.json"
+    if args.resume:
+        if json.loads(manifest.read_text()) != hashes:
+            parser.error("release artifacts differ from the original run")
+    else:
+        manifest.write_text(json.dumps(hashes, indent=2) + "\n")
     ldd = subprocess.check_output(["ldd", REPO / "target/release/prdb-executor"], text=True)
     runtime = [part for path in sorted(set(re.findall(r"(?m)(?:^|\s)(/\S+)", ldd)))
                for part in ("--runtime-read-execute", path)]
     def run(size, config):
+        label = f"{size:g}g-{config[0]}x{config[1]}"
+        evidence = output / label
+        if evidence.exists():
+            summary = evidence / "summary.json"
+            if summary.is_file():
+                result = json.loads(summary.read_text())
+                if result["copy_rows"] or result["batch_errors"]:
+                    print(f"{label}: reusing recorded COPY trial", flush=True)
+                    return result
+            evidence.rename(output / f"{label}-incomplete-{time.time_ns()}")
         return trial(root, output, size, *config, runtime, artifacts, hashes)
 
     screen = [run(0.1, config) for config in SCREEN]
