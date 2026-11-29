@@ -61,7 +61,12 @@ impl LandlockPolicy {
     }
 
     /// Grant read and write access, including creation, removal, and truncate
-    /// operations, beneath a directory.
+    /// operations, beneath a directory. Includes directory listing
+    /// (`LANDLOCK_READ_DIR`) alongside file-content read access -- a caller
+    /// that can already create, delete, and rewrite every entry here gains
+    /// no meaningful capability from also being able to list them, and
+    /// trusted code that opens this directory itself (e.g. to validate it as
+    /// a scratch root) otherwise fails outright under enforcement.
     pub fn allow_writable(&mut self, path: impl AsRef<Path>) -> io::Result<&mut Self> {
         let path = path.as_ref();
         if !path.is_dir() {
@@ -70,7 +75,10 @@ impl LandlockPolicy {
                 "writable Landlock rules require a directory",
             ));
         }
-        self.add_path(path, LANDLOCK_WRITE_ACCESS | LANDLOCK_READ_ACCESS)
+        self.add_path(
+            path,
+            LANDLOCK_WRITE_ACCESS | LANDLOCK_READ_ACCESS | LANDLOCK_READ_DIR,
+        )
     }
 
     fn add_path(&mut self, path: &Path, access: u64) -> io::Result<&mut Self> {

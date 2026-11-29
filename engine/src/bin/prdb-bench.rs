@@ -22,78 +22,106 @@ enum WorkloadMode {
     MicroInsert,
 }
 
-struct Config {
+/// Configuration for `prdb-bench provision`: schema/workload-profile setup
+/// plus the initial TPC-C/TPC-H-style data load. Separate from
+/// `RunTestConfig` so a loaded instance can be measured repeatedly without
+/// re-provisioning or re-loading.
+struct ProvisionConfig {
     address: String,
     admin_credentials: PathBuf,
     prdb_client: PathBuf,
     size_gb: f64,
-    bench_root: PathBuf,
-    run_dir: Option<PathBuf>,
+    run_dir: PathBuf,
     oltp_threads: usize,
-    olap_threads: usize,
-    duration_secs: u64,
-    warmup_secs: u64,
-    workload: WorkloadMode,
     insert_batch_size: usize,
     load_threads: usize,
-    keep_data: bool,
-    micro_insert_batch_rows: usize,
 }
 
-impl Default for Config {
+impl Default for ProvisionConfig {
     fn default() -> Self {
-        let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
         Self {
             address: "127.0.0.1:15432".to_owned(),
             admin_credentials: PathBuf::new(),
             prdb_client: PathBuf::from("target/release/prdb-client"),
             size_gb: 5.0,
-            bench_root: PathBuf::from(home).join("tmp/prdb-bench"),
-            run_dir: None,
+            run_dir: PathBuf::new(),
             oltp_threads: 4,
+            insert_batch_size: 1000,
+            load_threads: 8,
+        }
+    }
+}
+
+/// Configuration for `prdb-bench run-test`: the measurement workload against
+/// an already-provisioned, already-loaded `--run-dir`.
+struct RunTestConfig {
+    address: String,
+    admin_credentials: PathBuf,
+    run_dir: PathBuf,
+    /// Test-thread concurrency. If omitted, defaults to the `--oltp-threads`
+    /// value `provision` used to size the dataset (read from
+    /// `run-dir/provision.meta`); if given explicitly, it must match that
+    /// value exactly, since the OLTP threads' warehouse targeting depends on
+    /// the warehouse count `provision` actually loaded.
+    oltp_threads: Option<usize>,
+    olap_threads: usize,
+    duration_secs: u64,
+    warmup_secs: u64,
+    workload: WorkloadMode,
+    micro_insert_batch_rows: usize,
+}
+
+impl Default for RunTestConfig {
+    fn default() -> Self {
+        Self {
+            address: "127.0.0.1:15432".to_owned(),
+            admin_credentials: PathBuf::new(),
+            run_dir: PathBuf::new(),
+            oltp_threads: None,
             olap_threads: 2,
             duration_secs: 60,
             warmup_secs: 5,
             workload: WorkloadMode::Mixed,
-            insert_batch_size: 1000,
-            load_threads: 8,
-            keep_data: false,
             micro_insert_batch_rows: 1,
         }
     }
 }
 
-fn print_help() {
-    println!(
-        "prdb-bench [options]\n\
-         --address IP:PORT             Gateway address (default 127.0.0.1:15432)\n\
-         --admin-credentials PATH      Admin credentials file (required)\n\
-         --prdb-client PATH            Path to prdb-client binary\n\
-         --size-gb N                   Target database size in GB (default 5.0)\n\
-         --bench-root PATH             External benchmark root (default $HOME/tmp/prdb-bench)\n\
-         --run-dir PATH                Explicit run directory\n\
-         --oltp-threads N              Concurrent TPC-C threads (default 4)\n\
-         --olap-threads N              Concurrent TPC-H threads (default 2)\n\
-         --duration-secs N             Measurement duration in seconds (default 60)\n\
-         --warmup-secs N               Warmup duration in seconds (default 5)\n\
-         --workload mixed|tpcc|tpch|micro-insert    Workload mode (default mixed)\n\
-         --insert-batch-size N         Number of rows per insert batch (default 1000)\n\
-         --load-threads N              Concurrent connections for initial data load (default 8)\n\
-         --micro-insert-batch-rows N   Rows per INSERT statement in --workload micro-insert (default 1)\n\
-         --keep-data                   Preserve run directory after completion"
+/// Parse (and discard) a deprecated `--keep-data` flag shared by both
+/// subcommands: `provision` never deletes `--run-dir` and `run-test` only
+/// ever adds a new timestamped `results/` subdirectory, so there is nothing
+/// left for it to control, but existing invocations that still pass it
+/// shouldn't hard-fail.
+fn warn_keep_data_deprecated() {
+    eprintln!(
+        "prdb-bench: --keep-data is deprecated and ignored (provision/run-test never delete --run-dir)"
     );
 }
 
-fn parse_args() -> Result<Config, String> {
-    let mut cfg = Config::default();
-    let mut args = env::args().skip(1);
+fn print_provision_help() {
+    println!(
+        "prdb-bench provision [options]\n\
+         --address IP:PORT             Gateway address (default 127.0.0.1:15432)\n\
+         --admin-credentials PATH      Admin credentials file (required)\n\
+         --prdb-client PATH            Path to prdb-client binary\n\
+         --run-dir PATH                Persistent run directory (required)\n\
+         --size-gb N                   Target database size in GB (default 5.0)\n\
+         --oltp-threads N              Warehouse-count sizing input (default 4)\n\
+         --insert-batch-size N         Number of rows per insert batch (default 1000)\n\
+         --load-threads N              Concurrent connections for initial data load (default 8)"
+    );
+}
+
+fn parse_provision_args() -> Result<ProvisionConfig, String> {
+    let mut cfg = ProvisionConfig::default();
+    let mut args = env::args().skip(2);
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
-            print_help();
+            print_provision_help();
             std::process::exit(0);
         }
         if flag == "--keep-data" {
-            cfg.keep_data = true;
+            warn_keep_data_deprecated();
             continue;
         }
         let val = args
@@ -103,16 +131,76 @@ fn parse_args() -> Result<Config, String> {
             "--address" => cfg.address = val,
             "--admin-credentials" => cfg.admin_credentials = PathBuf::from(val),
             "--prdb-client" => cfg.prdb_client = PathBuf::from(val),
+            "--run-dir" => cfg.run_dir = PathBuf::from(val),
             "--size-gb" => {
                 cfg.size_gb = val.parse().map_err(|_| "invalid --size-gb")?;
                 if cfg.size_gb <= 0.0 {
                     return Err("--size-gb must be positive".to_owned());
                 }
             }
-            "--bench-root" => cfg.bench_root = PathBuf::from(val),
-            "--run-dir" => cfg.run_dir = Some(PathBuf::from(val)),
             "--oltp-threads" => {
                 cfg.oltp_threads = val.parse().map_err(|_| "invalid --oltp-threads")?;
+            }
+            "--insert-batch-size" => {
+                cfg.insert_batch_size = val.parse().map_err(|_| "invalid --insert-batch-size")?;
+                if cfg.insert_batch_size == 0 {
+                    return Err("--insert-batch-size must be positive".to_owned());
+                }
+            }
+            "--load-threads" => {
+                cfg.load_threads = val.parse().map_err(|_| "invalid --load-threads")?;
+                if cfg.load_threads == 0 {
+                    return Err("--load-threads must be positive".to_owned());
+                }
+            }
+            other => return Err(format!("unknown option: {other}")),
+        }
+    }
+    if cfg.admin_credentials.as_os_str().is_empty() {
+        return Err("--admin-credentials is required".to_owned());
+    }
+    if cfg.run_dir.as_os_str().is_empty() {
+        return Err("--run-dir is required".to_owned());
+    }
+    Ok(cfg)
+}
+
+fn print_run_test_help() {
+    println!(
+        "prdb-bench run-test [options]\n\
+         --address IP:PORT             Gateway address (default 127.0.0.1:15432)\n\
+         --admin-credentials PATH      Admin credentials file (required)\n\
+         --run-dir PATH                Already-provisioned run directory (required)\n\
+         --oltp-threads N              Concurrent TPC-C threads (default: provisioned value)\n\
+         --olap-threads N              Concurrent TPC-H threads (default 2)\n\
+         --duration-secs N             Measurement duration in seconds (default 60)\n\
+         --warmup-secs N               Warmup duration in seconds (default 5)\n\
+         --workload mixed|tpcc|tpch|micro-insert    Workload mode (default mixed)\n\
+         --micro-insert-batch-rows N   Rows per INSERT statement in --workload micro-insert (default 1)"
+    );
+}
+
+fn parse_run_test_args() -> Result<RunTestConfig, String> {
+    let mut cfg = RunTestConfig::default();
+    let mut args = env::args().skip(2);
+    while let Some(flag) = args.next() {
+        if flag == "--help" || flag == "-h" {
+            print_run_test_help();
+            std::process::exit(0);
+        }
+        if flag == "--keep-data" {
+            warn_keep_data_deprecated();
+            continue;
+        }
+        let val = args
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag.as_str() {
+            "--address" => cfg.address = val,
+            "--admin-credentials" => cfg.admin_credentials = PathBuf::from(val),
+            "--run-dir" => cfg.run_dir = PathBuf::from(val),
+            "--oltp-threads" => {
+                cfg.oltp_threads = Some(val.parse().map_err(|_| "invalid --oltp-threads")?);
             }
             "--olap-threads" => {
                 cfg.olap_threads = val.parse().map_err(|_| "invalid --olap-threads")?;
@@ -138,25 +226,53 @@ fn parse_args() -> Result<Config, String> {
                     return Err("--micro-insert-batch-rows must be positive".to_owned());
                 }
             }
-            "--insert-batch-size" => {
-                cfg.insert_batch_size = val.parse().map_err(|_| "invalid --insert-batch-size")?;
-                if cfg.insert_batch_size == 0 {
-                    return Err("--insert-batch-size must be positive".to_owned());
-                }
-            }
-            "--load-threads" => {
-                cfg.load_threads = val.parse().map_err(|_| "invalid --load-threads")?;
-                if cfg.load_threads == 0 {
-                    return Err("--load-threads must be positive".to_owned());
-                }
-            }
             other => return Err(format!("unknown option: {other}")),
         }
     }
     if cfg.admin_credentials.as_os_str().is_empty() {
         return Err("--admin-credentials is required".to_owned());
     }
+    if cfg.run_dir.as_os_str().is_empty() {
+        return Err("--run-dir is required".to_owned());
+    }
     Ok(cfg)
+}
+
+/// `provision` writes the `--size-gb`/`--oltp-threads` it actually used to
+/// size the loaded dataset into `run-dir/provision.meta`. `run-test` must
+/// read this back rather than trust its own flags, since the warehouse count
+/// (and therefore OLTP thread warehouse targeting) was fixed at load time.
+fn write_provision_meta(run_dir: &Path, size_gb: f64, oltp_threads: usize) -> Result<(), String> {
+    let path = run_dir.join("provision.meta");
+    fs::write(
+        &path,
+        format!("SIZE_GB={size_gb}\nOLTP_THREADS={oltp_threads}\n"),
+    )
+    .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn read_provision_meta(run_dir: &Path) -> Result<(f64, usize), String> {
+    let path = run_dir.join("provision.meta");
+    let text = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "failed to read {} (run `prdb-bench provision` for this --run-dir first): {e}",
+            path.display()
+        )
+    })?;
+    let mut size_gb = None;
+    let mut oltp_threads = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("SIZE_GB=") {
+            size_gb = v.parse().ok();
+        }
+        if let Some(v) = line.strip_prefix("OLTP_THREADS=") {
+            oltp_threads = v.parse().ok();
+        }
+    }
+    let size_gb = size_gb.ok_or_else(|| format!("missing SIZE_GB in {}", path.display()))?;
+    let oltp_threads =
+        oltp_threads.ok_or_else(|| format!("missing OLTP_THREADS in {}", path.display()))?;
+    Ok((size_gb, oltp_threads))
 }
 
 type QueryLogger = Arc<Mutex<BufWriter<File>>>;
@@ -185,7 +301,7 @@ fn log_query(
     }
 }
 
-fn run_admin_sql(cfg: &Config, logger: &QueryLogger, sql: &str) -> Result<String, String> {
+fn run_admin_sql(cfg: &ProvisionConfig, logger: &QueryLogger, sql: &str) -> Result<String, String> {
     let t0 = Instant::now();
     let mut child = Command::new(&cfg.prdb_client)
         .args(["admin-sql", "--address", &cfg.address, "--credentials"])
@@ -226,7 +342,7 @@ fn run_admin_sql(cfg: &Config, logger: &QueryLogger, sql: &str) -> Result<String
 }
 
 fn create_bench_users_and_credentials(
-    cfg: &Config,
+    cfg: &ProvisionConfig,
     oltp_creds_path: &Path,
     olap_creds_path: &Path,
 ) -> Result<(), String> {
@@ -353,7 +469,7 @@ fn compute_profile_limits(size_gb: f64) -> (u64, u64, u64, u64, u64, u64, u64) {
 }
 
 fn provision_profiles_and_schema(
-    cfg: &Config,
+    cfg: &ProvisionConfig,
     logger: &QueryLogger,
     oltp_creds_path: &Path,
     olap_creds_path: &Path,
@@ -546,7 +662,7 @@ fn provision_profiles_and_schema(
 }
 
 fn generate_scope(
-    cfg: &Config,
+    cfg: &ProvisionConfig,
     credentials_path: &Path,
     output: &Path,
     table_names: &[&str],
@@ -606,7 +722,7 @@ fn generate_scope(
 }
 
 fn generate_and_load_data(
-    cfg: &Config,
+    cfg: &ProvisionConfig,
     logger: &QueryLogger,
     admin_scope: &Path,
     query_dir: &Path,
@@ -973,11 +1089,11 @@ fn autocommit_result(
 /// before/after comparisons of commit-path changes have a number that isn't
 /// polluted by client-side connection/process overhead. Bucket boundaries are
 /// fixed by the server: <=1ms, <=5ms, <=10ms, <=50ms, <=100ms, >100ms.
-fn print_commit_latency_histogram(cfg: &Config, address: std::net::SocketAddr) {
+fn print_commit_latency_histogram(admin_credentials: &Path, address: std::net::SocketAddr) {
     use prdb_engine::client_credentials::read_client_credentials;
     use prdb_engine::client_submit::AdminClient;
 
-    let mut admin_creds = match read_client_credentials(&cfg.admin_credentials) {
+    let mut admin_creds = match read_client_credentials(admin_credentials) {
         Ok(creds) => creds,
         Err(e) => {
             eprintln!("prdb-bench: failed to read admin credentials for histogram: {e}");
@@ -1147,22 +1263,39 @@ fn main() {
         }
         return;
     }
-    if let Err(e) = run() {
+    let result = match raw_args.get(1).map(String::as_str) {
+        Some("provision") => run_provision(),
+        Some("run-test") => run_test(),
+        Some("--help") | Some("-h") | None => {
+            print_top_level_help();
+            return;
+        }
+        Some(other) => Err(format!(
+            "unknown subcommand '{other}' (expected 'provision' or 'run-test')"
+        )),
+    };
+    if let Err(e) = result {
         eprintln!("prdb-bench: {e}");
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<(), String> {
-    let cfg = parse_args()?;
-    let run_id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs();
-    let run_dir = cfg
-        .run_dir
-        .clone()
-        .unwrap_or_else(|| cfg.bench_root.join(format!("runs/r{run_id}")));
+fn print_top_level_help() {
+    println!(
+        "prdb-bench <subcommand> [options]\n\
+         Subcommands:\n\
+         \u{20}\u{20}provision   Provision schema/workload profiles and load data into --run-dir\n\
+         \u{20}\u{20}run-test    Run the measurement workload against an already-provisioned --run-dir\n\
+         Run `prdb-bench <subcommand> --help` for its options."
+    );
+}
+
+/// Provision schema/workload profiles and load data into a persistent
+/// `--run-dir`. Never deletes `--run-dir`; `run-test` can be invoked against
+/// it repeatedly afterward without re-provisioning or re-loading.
+fn run_provision() -> Result<(), String> {
+    let cfg = parse_provision_args()?;
+    let run_dir = cfg.run_dir.clone();
     let query_dir = run_dir.join("queries");
     let log_dir = run_dir.join("logs");
     fs::create_dir_all(&query_dir)
@@ -1210,7 +1343,7 @@ fn run() -> Result<(), String> {
         load_started.elapsed()
     );
 
-    let (oltp_paths, olap_paths) = write_query_files(&query_dir)?;
+    write_query_files(&query_dir)?;
     let oltp_scope = run_dir.join("oltp.scope");
     let olap_scope = run_dir.join("olap.scope");
     generate_scope(
@@ -1230,6 +1363,56 @@ fn run() -> Result<(), String> {
         &[Operation::Select],
     )?;
 
+    write_provision_meta(&run_dir, cfg.size_gb, cfg.oltp_threads)?;
+    println!(
+        "prdb-bench: provisioning complete; run `prdb-bench run-test --run-dir {}` to measure",
+        run_dir.display()
+    );
+    Ok(())
+}
+
+/// Run the OLTP/OLAP/micro-insert measurement workload against an
+/// already-provisioned `--run-dir`, writing results into a fresh
+/// `results/r<timestamp>/` subdirectory each call so repeated invocations
+/// against the same loaded data never clobber each other.
+fn run_test() -> Result<(), String> {
+    let cfg = parse_run_test_args()?;
+    let run_dir = cfg.run_dir.clone();
+    let query_dir = run_dir.join("queries");
+    let oltp_creds = run_dir.join("oltp.creds");
+    let olap_creds = run_dir.join("olap.creds");
+    let oltp_scope = run_dir.join("oltp.scope");
+    let olap_scope = run_dir.join("olap.scope");
+    let load_scope = run_dir.join("load.scope");
+
+    let (provisioned_size_gb, provisioned_oltp_threads) = read_provision_meta(&run_dir)?;
+    let oltp_threads = match cfg.oltp_threads {
+        Some(v) if v != provisioned_oltp_threads => {
+            return Err(format!(
+                "--oltp-threads {v} does not match the {provisioned_oltp_threads} this \
+                 --run-dir was provisioned with ({}); omit --oltp-threads to use the \
+                 provisioned value, or re-provision with --oltp-threads {v}",
+                run_dir.join("provision.meta").display()
+            ));
+        }
+        Some(v) => v,
+        None => provisioned_oltp_threads,
+    };
+
+    let test_run_id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_micros();
+    let test_dir = run_dir.join("results").join(format!("r{test_run_id}"));
+    fs::create_dir_all(&test_dir)
+        .map_err(|e| format!("failed to create {}: {e}", test_dir.display()))?;
+    let query_log_path = test_dir.join("queries.log");
+    let query_log_file = File::create(&query_log_path)
+        .map_err(|e| format!("failed to create {}: {e}", query_log_path.display()))?;
+    let logger: QueryLogger = Arc::new(Mutex::new(BufWriter::new(query_log_file)));
+
+    let (oltp_paths, olap_paths) = write_query_files(&query_dir)?;
+
     let stats: Arc<Mutex<BTreeMap<String, QueryStats>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let record = Arc::new(AtomicBool::new(false));
@@ -1241,12 +1424,12 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("invalid --address {}: {e}", cfg.address))?;
 
     if cfg.workload == WorkloadMode::Mixed || cfg.workload == WorkloadMode::Tpcc {
-        let (warehouses, _, _) = dataset_sizes(cfg.size_gb, cfg.oltp_threads);
-        for tid in 0..cfg.oltp_threads {
+        let (warehouses, _, _) = dataset_sizes(provisioned_size_gb, oltp_threads);
+        for tid in 0..oltp_threads {
             let creds = oltp_creds.clone();
             let scope = oltp_scope.clone();
             let w_id = (tid % warehouses) + 1;
-            let pay_path = query_dir.join(format!("tpcc_payment_update_t{tid}.sql"));
+            let pay_path = test_dir.join(format!("tpcc_payment_update_t{tid}.sql"));
             fs::write(
                 &pay_path,
                 format!("UPDATE warehouse SET w_ytd = w_ytd + 10.00 WHERE w_id = {w_id};\n"),
@@ -1258,7 +1441,7 @@ fn run() -> Result<(), String> {
                     *path = pay_path.clone();
                 }
             }
-            let receipt_path = query_dir.join(format!("bench_oltp_receipt_t{tid}.receipt"));
+            let receipt_path = test_dir.join(format!("bench_oltp_receipt_t{tid}.receipt"));
             let stats_c = Arc::clone(&stats);
             let logger_c = Arc::clone(&logger);
             let stop_c = Arc::clone(&stop);
@@ -1337,7 +1520,7 @@ fn run() -> Result<(), String> {
             let creds = olap_creds.clone();
             let scope = olap_scope.clone();
             let queries = olap_paths.clone();
-            let receipt_path = query_dir.join(format!("bench_olap_receipt_t{tid}.receipt"));
+            let receipt_path = test_dir.join(format!("bench_olap_receipt_t{tid}.receipt"));
             let stats_c = Arc::clone(&stats);
             let logger_c = Arc::clone(&logger);
             let stop_c = Arc::clone(&stop);
@@ -1415,7 +1598,7 @@ fn run() -> Result<(), String> {
         let creds = cfg.admin_credentials.clone();
         let scope = load_scope.clone();
         let batch_rows = cfg.micro_insert_batch_rows;
-        let receipt_path = query_dir.join("bench_micro_insert_receipt.receipt");
+        let receipt_path = test_dir.join("bench_micro_insert_receipt.receipt");
         let stats_c = Arc::clone(&stats);
         let logger_c = Arc::clone(&logger);
         let stop_c = Arc::clone(&stop);
@@ -1557,16 +1740,13 @@ fn run() -> Result<(), String> {
         }
     }
 
-    print_commit_latency_histogram(&cfg, bench_address);
+    print_commit_latency_histogram(&cfg.admin_credentials, bench_address);
 
-    let results_path = run_dir.join("results.json");
+    let results_path = test_dir.join("results.json");
     let mut f = File::create(&results_path).map_err(|e| e.to_string())?;
     writeln!(f, "{{\n{}\n}}", json_entries.join(",\n")).map_err(|e| e.to_string())?;
     println!("\nResults written to {}", results_path.display());
     println!("Query log written to {}", query_log_path.display());
 
-    if !cfg.keep_data {
-        let _ = fs::remove_dir_all(&run_dir);
-    }
     Ok(())
 }

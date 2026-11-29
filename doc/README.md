@@ -28,3 +28,4 @@ flowchart LR
 - **[Security & Authorization Model](security.md)** — Default-deny enforcement, scope intersection, row/column/cell policies, `REDACTED` semantics, and Linux sandboxing.
 - **[Client & SDK Guide](client.md)** — Using `prdb-client`, TinyCC compilation profiles, `admin-sql`, and `interactive-sql` sessions.
 - **[Interactive Docker Compose Demo](docker-demo.md)** — Step-by-step hands-on demo using `docker/compose.yaml` to test column, row, and cell policies live.
+- **[Benchmark Tooling](benchmark.md)** — Managing named benchmark instances with `run_benchmark.sh`: provision once, measure repeatedly, update/stop/delete.
