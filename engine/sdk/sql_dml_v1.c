@@ -167,6 +167,110 @@ failed_insert:
     return fail_at(&state, status);
 }
 
+int32_t prdb_sdk_sql_parse_copy_v1(const uint8_t *sql, uint64_t sql_len,
+                                   prdb_sdk_copy_v1 *out,
+                                   uint32_t out_capacity,
+                                   uint32_t *error_offset_out) {
+    parser state;
+    prdb_sdk_copy_v1 result = {0};
+    int32_t status;
+
+    if (error_offset_out != NULL) *error_offset_out = 0;
+    if (sql == NULL || out == NULL || out_capacity < sizeof(*out)) {
+        return PRDB_SDK_SQL_INVALID_ARGUMENT;
+    }
+    if (sql_len == 0 || sql_len > PRDB_SDK_SQL_MAX_QUERY_BYTES) {
+        if (sql_len > PRDB_SDK_SQL_MAX_QUERY_BYTES && error_offset_out != NULL) {
+            *error_offset_out = (uint32_t)PRDB_SDK_SQL_MAX_QUERY_BYTES;
+        }
+        return sql_len == 0 ? PRDB_SDK_SQL_SYNTAX_ERROR
+                            : PRDB_SDK_SQL_LIMIT_EXCEEDED;
+    }
+    state = (parser){sql, (uint32_t)sql_len, 0, {TOKEN_END, 0, 0}, 0,
+                     PRDB_SDK_SQL_OK, 0};
+    result.struct_size = sizeof(result);
+    result.abi_version = PRDB_SDK_SQL_COPY_ABI_V1_VERSION;
+    result.sql = sql;
+    result.sql_len = sql_len;
+
+    status = advance(&state);
+    if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+    if (!token_is_keyword(&state, "COPY")) {
+        status = state.current.kind == TOKEN_IDENTIFIER
+                     ? PRDB_SDK_SQL_UNSUPPORTED_STATEMENT
+                     : PRDB_SDK_SQL_SYNTAX_ERROR;
+        state.error_offset = state.current.offset;
+        goto failed_copy;
+    }
+    status = advance(&state);
+    if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+    status = expect_identifier(&state, &result.relation);
+    if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+    if (state.current.kind == TOKEN_LEFT_PAREN) {
+        status = advance(&state);
+        if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+        for (;;) {
+            prdb_sdk_sql_span_v1 column = {0};
+            if (result.column_count >= PRDB_SDK_SQL_MAX_COPY_COLUMNS) {
+                status = PRDB_SDK_SQL_LIMIT_EXCEEDED;
+                state.error_offset = state.current.offset;
+                goto failed_copy;
+            }
+            status = expect_identifier(&state, &column);
+            if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+            for (uint32_t previous = 0; previous < result.column_count;
+                 ++previous) {
+                if (prdb_sdk_internal_spans_equal_ascii_case(
+                        sql, result.columns[previous], column)) {
+                    status = PRDB_SDK_SQL_SYNTAX_ERROR;
+                    state.error_offset = column.offset;
+                    goto failed_copy;
+                }
+            }
+            result.columns[result.column_count++] = column;
+            if (state.current.kind != TOKEN_COMMA) break;
+            status = advance(&state);
+            if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+        }
+        if (state.current.kind != TOKEN_RIGHT_PAREN) {
+            status = PRDB_SDK_SQL_SYNTAX_ERROR;
+            state.error_offset = state.current.offset;
+            goto failed_copy;
+        }
+        status = advance(&state);
+        if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+    }
+    if (!token_is_keyword(&state, "FROM")) {
+        status = PRDB_SDK_SQL_SYNTAX_ERROR;
+        state.error_offset = state.current.offset;
+        goto failed_copy;
+    }
+    status = advance(&state);
+    if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+    if (!token_is_keyword(&state, "BINARY")) {
+        status = PRDB_SDK_SQL_SYNTAX_ERROR;
+        state.error_offset = state.current.offset;
+        goto failed_copy;
+    }
+    status = advance(&state);
+    if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+    if (state.current.kind == TOKEN_SEMICOLON) {
+        status = advance(&state);
+        if (status != PRDB_SDK_SQL_OK) goto failed_copy;
+    }
+    if (state.current.kind != TOKEN_END) {
+        status = PRDB_SDK_SQL_SYNTAX_ERROR;
+        state.error_offset = state.current.offset;
+        goto failed_copy;
+    }
+    *out = result;
+    return PRDB_SDK_SQL_OK;
+
+failed_copy:
+    if (error_offset_out != NULL) *error_offset_out = state.error_offset;
+    return fail_at(&state, status);
+}
+
 int32_t prdb_sdk_sql_parse_update_v1(const uint8_t *sql, uint64_t sql_len,
                                      prdb_sdk_update_v1 *out,
                                      uint32_t out_capacity,

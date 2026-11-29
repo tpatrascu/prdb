@@ -22,6 +22,8 @@ pub struct InvocationV1 {
     pub parameters_len: u64,
     pub sql_data: *const u8,
     pub sql_data_len: u64,
+    pub copy_rows_data: *const u8,
+    pub copy_rows_data_len: u64,
 }
 
 #[repr(C)]

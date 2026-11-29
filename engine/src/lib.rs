@@ -15,6 +15,8 @@ pub mod client_sql;
 pub mod client_sql_runner;
 pub mod client_submit;
 pub mod commit;
+pub mod copy_client;
+pub mod copy_rows;
 pub mod credentials;
 pub mod ddl_fence;
 pub mod ddl_sql;

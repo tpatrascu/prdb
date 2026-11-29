@@ -26,6 +26,11 @@ typedef struct prdb_sdk_sql_batch_statement_v1 {
     uint64_t sql_len;
     const uint8_t *parameters;
     uint64_t parameters_len;
+    /* The invocation's bound CPY1 payload (invocation->copy_rows_data),
+     * carried alongside every statement in the batch; a COPY invocation
+     * carries exactly one statement, so no per-statement selection exists. */
+    const uint8_t *copy_rows_data;
+    uint64_t copy_rows_data_len;
 } prdb_sdk_sql_batch_statement_v1;
 
 typedef int32_t (*prdb_sdk_sql_batch_statement_runner_v1_fn)(

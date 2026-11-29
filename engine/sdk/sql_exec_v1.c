@@ -3,6 +3,7 @@
 #include "prdb_sdk_sql_dml_v1.h"
 #include "prdb_sdk_sql_order_v1.h"
 #include "prdb_sdk_sql_spill_sort_v1.h"
+#include "sql_internal.h"
 #include "sql_parameter_internal.h"
 
 #include <string.h>
@@ -903,7 +904,7 @@ int32_t prdb_sdk_sql_execute_insert_v1(
     return PRDB_SDK_SQL_EXEC_OK;
 }
 
-static uint64_t insert_batch_row_record_bytes(
+PRDB_SDK_INTERNAL uint64_t insert_batch_row_record_bytes(
     const prdb_sdk_executor_insert_value_v1 *values, uint32_t value_count) {
     uint64_t bytes = PRDB_EXECUTOR_STAGE_INSERT_REQUEST_HEADER_BYTES;
     for (uint32_t i = 0; i < value_count; ++i) {

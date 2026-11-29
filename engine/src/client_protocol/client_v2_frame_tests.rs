@@ -1,4 +1,4 @@
-use super::json::encode_base64;
+use super::json::{decode_lower_hex_hash, encode_base64};
 use super::{
     CLIENT_V2_PACKAGE_STATUS_KIND, CLIENT_V2_TX_ATTACH_KIND, CLIENT_V2_TX_BEGIN_KIND,
     CLIENT_V2_TX_COMMIT_KIND, CLIENT_V2_TX_ROLLBACK_KIND, CLIENT_V2_TX_STATUS_KIND,
@@ -148,6 +148,57 @@ fn sql_text_prepare_requires_no_artifact_or_manifest_and_defaults_to_native_arti
     assert_eq!(
         decoded_legacy.submission_kind,
         crate::supervisor::SubmissionKind::NativeArtifact
+    );
+}
+
+#[test]
+fn copy_rows_prepare_fields_are_optional_and_sql_text_only() {
+    let empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let sql_text = format!(
+        "{{\"submission_kind\":\"sql_text\",\"manifest_version\":0,\"manifest\":\"\",\"artifact_bytes\":\"0\",\"artifact_sha256\":\"{empty_sha256}\",\"parameter_bytes\":\"0\",\"parameter_sha256\":\"{empty_sha256}\",\"sql_data_bytes\":\"0\",\"sql_data_sha256\":\"{empty_sha256}\",\"scope_version\":1,\"requested_scope\":\"AQ==\",\"deadline_ms\":\"1\"}}"
+    );
+
+    // Omitting copy_rows_bytes/copy_rows_sha256 defaults to an empty,
+    // empty-hash payload (matches what seal()'s digest check expects for a
+    // reservation whose copy_rows buffer stays empty).
+    let decoded = decode_client_prepare_for_protocol(sql_text.as_bytes(), 1).unwrap();
+    assert_eq!(decoded.copy_rows_bytes, 0);
+    assert_eq!(
+        decoded.copy_rows_sha256,
+        decode_lower_hex_hash(empty_sha256).unwrap()
+    );
+
+    // Declaring one of the pair without the other is rejected.
+    let only_bytes = sql_text.replace(
+        "\"deadline_ms\":\"1\"}",
+        "\"deadline_ms\":\"1\",\"copy_rows_bytes\":\"4\"}",
+    );
+    assert_eq!(
+        decode_client_prepare_for_protocol(only_bytes.as_bytes(), 1),
+        Err(ClientControlError::MissingKey)
+    );
+
+    // Both present and consistent decode correctly for a SqlText submission.
+    let copy_rows_hash = "a4d99a0594f30b09fa5361a9bb7fa8e6b0dc1e20bba64dc74bb7a62b1253684d";
+    let with_copy_rows = sql_text.replace(
+        "\"deadline_ms\":\"1\"}",
+        &format!(
+            "\"deadline_ms\":\"1\",\"copy_rows_bytes\":\"4\",\"copy_rows_sha256\":\"{copy_rows_hash}\"}}"
+        ),
+    );
+    let decoded = decode_client_prepare_for_protocol(with_copy_rows.as_bytes(), 1).unwrap();
+    assert_eq!(decoded.copy_rows_bytes, 4);
+    assert_eq!(
+        decoded.copy_rows_sha256,
+        decode_lower_hex_hash(copy_rows_hash).unwrap()
+    );
+
+    // A nonzero copy_rows payload on a NativeArtifact submission is
+    // rejected -- COPY is SqlText-only.
+    let native_artifact = r#"{"manifest_version":1,"manifest":"AQ==","artifact_bytes":"1","artifact_sha256":"0000000000000000000000000000000000000000000000000000000000000000","parameter_bytes":"0","parameter_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","sql_data_bytes":"0","sql_data_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","scope_version":1,"requested_scope":"AQ==","deadline_ms":"1","sdk_library_mode":"repository","copy_rows_bytes":"4","copy_rows_sha256":"a4d99a0594f30b09fa5361a9bb7fa8e6b0dc1e20bba64dc74bb7a62b1253684d"}"#;
+    assert_eq!(
+        decode_client_prepare_for_protocol(native_artifact.as_bytes(), 1),
+        Err(ClientControlError::InvalidPrepare)
     );
 }
 

@@ -136,6 +136,25 @@ impl AdminClient {
         .map(|(result, _)| result)
     }
 
+    /// Eagerly refresh `schema_name.table_name`'s committed-row-population
+    /// statistics, instead of waiting for the next background
+    /// statistics-maintenance tick (every 900s) to reach it. Intended for
+    /// admin/ops tooling to call right after a `COPY` bulk load completes.
+    pub fn refresh_table_statistics(
+        &mut self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<AdminOperationResult, ClientSubmitError> {
+        validate_admin_name(schema_name)?;
+        validate_admin_name(table_name)?;
+        self.execute_admin_operation(
+            "statistics.refresh_table",
+            format!("{{\"schema_name\":\"{schema_name}\",\"table_name\":\"{table_name}\"}}"),
+            Some("table_id"),
+        )
+        .map(|(result, _)| result)
+    }
+
     /// Create a table with typed columns. The result preserves the server's
     /// column order and returns each generated column ID in that same order.
     pub fn create_table(

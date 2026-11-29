@@ -1,4 +1,5 @@
 #include "prdb_sdk_sql_dml_v1.h"
+#include "prdb_sdk_sql_copy_v1.h"
 
 #include <assert.h>
 #include <string.h>
@@ -154,5 +155,55 @@ int main(void) {
                missing_delete_where_sql, sizeof(missing_delete_where_sql) - 1,
                &delete_statement, sizeof(delete_statement), &error_offset) ==
            PRDB_SDK_SQL_SYNTAX_ERROR);
+
+    static const uint8_t copy_sql[] = "COPY widgets (label, id) FROM BINARY;";
+    static const uint8_t copy_positional_sql[] = "COPY widgets FROM BINARY";
+    static const uint8_t copy_duplicate_column_sql[] =
+        "COPY widgets (id, ID) FROM BINARY";
+    static const uint8_t copy_missing_binary_sql[] = "COPY widgets FROM";
+    static const uint8_t copy_values_sql[] =
+        "COPY widgets VALUES ($1) FROM BINARY";
+    static const uint8_t not_copy_sql[] =
+        "INSERT INTO widgets VALUES ($1)";
+    prdb_sdk_copy_v1 copy_statement = {0};
+    prdb_sdk_copy_v1 copy_v2 = {0};
+
+    assert(prdb_sdk_sql_parse_copy_v1(
+               copy_sql, sizeof(copy_sql) - 1, &copy_statement,
+               sizeof(copy_statement), &error_offset) == PRDB_SDK_SQL_OK);
+    assert(copy_statement.abi_version == PRDB_SDK_SQL_COPY_ABI_V1_VERSION);
+    assert(copy_statement.relation.length == 7 &&
+           memcmp(copy_statement.sql + copy_statement.relation.offset,
+                  "widgets", 7) == 0);
+    assert(copy_statement.column_count == 2);
+    assert(copy_statement.columns[0].length == 5 &&
+           memcmp(copy_statement.sql + copy_statement.columns[0].offset,
+                  "label", 5) == 0);
+    assert(copy_statement.columns[1].length == 2 &&
+           memcmp(copy_statement.sql + copy_statement.columns[1].offset,
+                  "id", 2) == 0);
+
+    assert(prdb_sdk_sql_parse_copy_v1(
+               copy_positional_sql, sizeof(copy_positional_sql) - 1,
+               &copy_v2, sizeof(copy_v2), &error_offset) == PRDB_SDK_SQL_OK);
+    assert(copy_v2.column_count == 0);
+    assert(copy_v2.relation.length == 7 &&
+           memcmp(copy_v2.sql + copy_v2.relation.offset, "widgets", 7) == 0);
+
+    assert(prdb_sdk_sql_parse_copy_v1(
+               copy_duplicate_column_sql,
+               sizeof(copy_duplicate_column_sql) - 1, &copy_v2,
+               sizeof(copy_v2), &error_offset) == PRDB_SDK_SQL_SYNTAX_ERROR);
+    assert(prdb_sdk_sql_parse_copy_v1(
+               copy_missing_binary_sql, sizeof(copy_missing_binary_sql) - 1,
+               &copy_v2, sizeof(copy_v2), &error_offset) ==
+           PRDB_SDK_SQL_SYNTAX_ERROR);
+    assert(prdb_sdk_sql_parse_copy_v1(
+               copy_values_sql, sizeof(copy_values_sql) - 1, &copy_v2,
+               sizeof(copy_v2), &error_offset) == PRDB_SDK_SQL_SYNTAX_ERROR);
+    assert(prdb_sdk_sql_parse_copy_v1(
+               not_copy_sql, sizeof(not_copy_sql) - 1, &copy_v2,
+               sizeof(copy_v2), &error_offset) ==
+           PRDB_SDK_SQL_UNSUPPORTED_STATEMENT);
     return 0;
 }

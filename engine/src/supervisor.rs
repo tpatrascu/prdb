@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_PARAMETER_BYTES: u64 = 1024 * 1024;
 pub const MAX_SQL_DATA_BYTES: u64 = crate::query_abi::MAX_SQL_DATA_BYTES;
+/// Ceiling for one COPY invocation's `CPY1` row payload — far larger than
+/// `MAX_SQL_DATA_BYTES` since COPY carries bulk row data, not SQL text.
+pub const MAX_COPY_ROWS_BYTES: u64 = crate::copy_rows::COPY_ROWS_MAX_PAYLOAD_BYTES as u64;
 pub const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 pub const MAX_SCOPE_BYTES: usize = 8 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
@@ -46,6 +49,7 @@ pub struct StagingLimits {
     pub max_artifact_bytes: u64,
     pub max_parameter_bytes: u64,
     pub max_sql_data_bytes: u64,
+    pub max_copy_rows_bytes: u64,
     pub max_deadline_ms: u64,
     pub max_live_reservations: usize,
     /// Maximum live reservations owned by one authenticated principal.
@@ -75,15 +79,17 @@ pub struct StagingRuntimeUsage {
 impl Default for StagingLimits {
     fn default() -> Self {
         Self {
-            max_global_reserved_bytes: 256 * 1024 * 1024,
+            max_global_reserved_bytes: 512 * 1024 * 1024,
             max_principal_reserved_bytes: MAX_ARTIFACT_BYTES
                 + MAX_PARAMETER_BYTES
                 + MAX_SQL_DATA_BYTES
+                + MAX_COPY_ROWS_BYTES
                 + MAX_MANIFEST_BYTES as u64
                 + MAX_SCOPE_BYTES as u64,
             max_artifact_bytes: MAX_ARTIFACT_BYTES,
             max_parameter_bytes: MAX_PARAMETER_BYTES,
             max_sql_data_bytes: MAX_SQL_DATA_BYTES,
+            max_copy_rows_bytes: MAX_COPY_ROWS_BYTES,
             max_deadline_ms: DEFAULT_MAX_DEADLINE_MS,
             max_live_reservations: 1024,
             max_live_reservations_per_principal: 128,
@@ -117,6 +123,10 @@ pub struct PrepareSubmission {
     pub parameter_sha256: [u8; 32],
     pub sql_data_bytes: u64,
     pub sql_data_sha256: [u8; 32],
+    /// Non-zero only for a `COPY ... FROM BINARY` invocation's `CPY1` row
+    /// payload; always zero for every other submission.
+    pub copy_rows_bytes: u64,
+    pub copy_rows_sha256: [u8; 32],
     pub deadline_ms: u64,
     pub workload_profile_id: [u8; 16],
     pub workload_profile: crate::workload_profile::WorkloadProfileLimits,
@@ -163,6 +173,7 @@ pub enum ChunkKind {
     Artifact,
     Parameters,
     SqlData,
+    CopyRows,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -171,6 +182,7 @@ pub struct StagingReservation {
     pub artifact_next_offset: u64,
     pub parameter_next_offset: u64,
     pub sql_data_next_offset: u64,
+    pub copy_rows_next_offset: u64,
 }
 
 #[derive(Debug)]
@@ -187,6 +199,7 @@ struct SealedSubmissionData {
     artifact: Arc<[u8]>,
     parameters: Arc<[u8]>,
     sql_data: Arc<[u8]>,
+    copy_rows: Arc<[u8]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -232,6 +245,7 @@ impl SealedSubmission {
             self.data.artifact.as_ref(),
             self.data.parameters.as_ref(),
             self.data.sql_data.as_ref(),
+            self.data.copy_rows.as_ref(),
         ] {
             digest.update((bytes.len() as u64).to_le_bytes());
             digest.update(bytes);
@@ -249,6 +263,10 @@ impl SealedSubmission {
 
     pub fn sql_data(&self) -> &[u8] {
         &self.data.sql_data
+    }
+
+    pub fn copy_rows(&self) -> &[u8] {
+        &self.data.copy_rows
     }
 
     pub fn sdk_library_pin(&self) -> Option<&crate::sdk_registry::SdkLibraryPin> {
@@ -277,9 +295,12 @@ struct Reservation {
     parameter_sha256: [u8; 32],
     sql_data_bytes: u64,
     sql_data_sha256: [u8; 32],
+    copy_rows_bytes: u64,
+    copy_rows_sha256: [u8; 32],
     artifact: Vec<u8>,
     parameters: Vec<u8>,
     sql_data: Vec<u8>,
+    copy_rows: Vec<u8>,
     sealed: Option<Arc<SealedSubmissionData>>,
     state: ReservationState,
     created_at: Instant,
@@ -477,6 +498,10 @@ impl StagingStore {
             .limits
             .max_sql_data_bytes
             .min(request.workload_profile.max_sql_data_bytes);
+        let max_copy_rows = self
+            .limits
+            .max_copy_rows_bytes
+            .min(request.workload_profile.max_copy_rows_bytes);
         let max_deadline = self
             .limits
             .max_deadline_ms
@@ -502,6 +527,9 @@ impl StagingStore {
             || !manifest_ok
             || request.parameter_bytes > max_params
             || request.sql_data_bytes > max_sql_data
+            || request.copy_rows_bytes > max_copy_rows
+            || (request.copy_rows_bytes != 0
+                && request.submission_kind != SubmissionKind::SqlText)
             || request.deadline_ms == 0
             || request.deadline_ms > max_deadline
             || request.requested_scope.is_empty()
@@ -513,6 +541,7 @@ impl StagingStore {
             .artifact_bytes
             .checked_add(request.parameter_bytes)
             .and_then(|size| size.checked_add(request.sql_data_bytes))
+            .and_then(|size| size.checked_add(request.copy_rows_bytes))
             .and_then(|size| size.checked_add(request.manifest.len() as u64))
             .and_then(|size| size.checked_add(request.requested_scope.len() as u64))
             .ok_or(StagingError::InvalidRequest)?;
@@ -621,9 +650,12 @@ impl StagingStore {
                 parameter_sha256: request.parameter_sha256,
                 sql_data_bytes: request.sql_data_bytes,
                 sql_data_sha256: request.sql_data_sha256,
+                copy_rows_bytes: request.copy_rows_bytes,
+                copy_rows_sha256: request.copy_rows_sha256,
                 artifact: Vec::new(),
                 parameters: Vec::new(),
                 sql_data: Vec::new(),
+                copy_rows: Vec::new(),
                 sealed: None,
                 state: ReservationState::Uploading,
                 created_at: Instant::now(),
@@ -641,6 +673,7 @@ impl StagingStore {
             artifact_next_offset: 0,
             parameter_next_offset: 0,
             sql_data_next_offset: 0,
+            copy_rows_next_offset: 0,
         })
     }
 
@@ -671,6 +704,7 @@ impl StagingStore {
             ChunkKind::Artifact => (&mut reservation.artifact, reservation.artifact_bytes),
             ChunkKind::Parameters => (&mut reservation.parameters, reservation.parameter_bytes),
             ChunkKind::SqlData => (&mut reservation.sql_data, reservation.sql_data_bytes),
+            ChunkKind::CopyRows => (&mut reservation.copy_rows, reservation.copy_rows_bytes),
         };
         let expected_offset =
             u64::try_from(buffer.len()).map_err(|_| StagingError::InvalidChunk)?;
@@ -764,7 +798,7 @@ impl StagingStore {
     /// Verify declared lengths and hashes, validate versioned metadata, and
     /// freeze the upload into immutable shared buffers.
     pub fn seal(&self, owner: StagingOwner, invocation_id: [u8; 16]) -> Result<(), StagingError> {
-        let (sealed_data, artifact_sha256, parameter_sha256, sql_data_sha256) = {
+        let (sealed_data, artifact_sha256, parameter_sha256, sql_data_sha256, copy_rows_sha256) = {
             let mut state = self.state.lock().map_err(|_| StagingError::Poisoned)?;
             reap_expired(
                 &mut state,
@@ -779,6 +813,7 @@ impl StagingStore {
             if reservation.artifact.len() as u64 != reservation.artifact_bytes
                 || reservation.parameters.len() as u64 != reservation.parameter_bytes
                 || reservation.sql_data.len() as u64 != reservation.sql_data_bytes
+                || reservation.copy_rows.len() as u64 != reservation.copy_rows_bytes
             {
                 discard_reservation(&mut state, invocation_id);
                 return Err(StagingError::InvalidContentLength);
@@ -786,12 +821,14 @@ impl StagingStore {
             let artifact_sha256 = reservation.artifact_sha256;
             let parameter_sha256 = reservation.parameter_sha256;
             let sql_data_sha256 = reservation.sql_data_sha256;
+            let copy_rows_sha256 = reservation.copy_rows_sha256;
             let sealed_data = Arc::new(SealedSubmissionData {
                 metadata: reservation.metadata.clone(),
                 interactive_package: reservation.interactive_package,
                 artifact: Arc::from(std::mem::take(&mut reservation.artifact)),
                 parameters: Arc::from(std::mem::take(&mut reservation.parameters)),
                 sql_data: Arc::from(std::mem::take(&mut reservation.sql_data)),
+                copy_rows: Arc::from(std::mem::take(&mut reservation.copy_rows)),
             });
             reservation.sealed = Some(Arc::clone(&sealed_data));
             reservation.state = ReservationState::Sealing;
@@ -800,12 +837,14 @@ impl StagingStore {
                 artifact_sha256,
                 parameter_sha256,
                 sql_data_sha256,
+                copy_rows_sha256,
             )
         };
 
         let digests_match = Sha256::digest(&sealed_data.artifact).as_slice() == artifact_sha256
             && Sha256::digest(&sealed_data.parameters).as_slice() == parameter_sha256
-            && Sha256::digest(&sealed_data.sql_data).as_slice() == sql_data_sha256;
+            && Sha256::digest(&sealed_data.sql_data).as_slice() == sql_data_sha256
+            && Sha256::digest(&sealed_data.copy_rows).as_slice() == copy_rows_sha256;
         if !digests_match {
             let mut state = self.state.lock().map_err(|_| StagingError::Poisoned)?;
             discard_reservation(&mut state, invocation_id);
@@ -1326,6 +1365,7 @@ fn discard_reservation(state: &mut StagingState, invocation_id: [u8; 16]) {
         .artifact_bytes
         .saturating_add(reservation.parameter_bytes)
         .saturating_add(reservation.sql_data_bytes)
+        .saturating_add(reservation.copy_rows_bytes)
         .saturating_add(reservation.metadata.manifest.len() as u64)
         .saturating_add(reservation.metadata.requested_scope.len() as u64);
     state.global_reserved_bytes = state.global_reserved_bytes.saturating_sub(reservation_size);
@@ -1566,6 +1606,8 @@ mod tests {
             parameter_sha256: Sha256::digest(parameters).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 30_000,
             workload_profile_id: crate::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
             workload_profile: crate::workload_profile::WorkloadProfileLimits::small_operational(),
@@ -1694,6 +1736,8 @@ mod tests {
                     parameter_sha256: Sha256::digest([]).into(),
                     sql_data_bytes: 4,
                     sql_data_sha256: Sha256::digest(b"sql!").into(),
+                    copy_rows_bytes: 0,
+                    copy_rows_sha256: Sha256::digest([]).into(),
                     deadline_ms: 30_000,
                     workload_profile_id: crate::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
                     workload_profile:
@@ -1721,6 +1765,104 @@ mod tests {
             staging.prepare(rejected_owner, rejected),
             Err(StagingError::InvalidRequest)
         );
+    }
+
+    #[test]
+    fn copy_rows_channel_requires_sql_text_and_the_bulk_load_profile() {
+        struct AcceptAnything;
+        impl SubmissionMetadataValidator for AcceptAnything {
+            fn supports_versions(&self, manifest_version: u32, scope_version: u32) -> bool {
+                (manifest_version == 0 || manifest_version == 1) && scope_version == 1
+            }
+
+            fn validate(&self, metadata: &SubmissionMetadata) -> bool {
+                metadata.requested_scope == requested_scope_fixture()
+                    && (metadata.manifest.is_empty() || metadata.manifest == b"manifest")
+            }
+        }
+
+        let staging = store(Arc::new(AcceptAnything));
+
+        // A NativeArtifact submission declaring a nonzero copy_rows payload
+        // is rejected at prepare() -- COPY is SqlText-only.
+        let non_sql_text_owner = make_owner(41, 42);
+        let mut non_sql_text = request(b"artifact", b"");
+        non_sql_text.copy_rows_bytes = 4;
+        non_sql_text.copy_rows_sha256 = Sha256::digest(b"copy").into();
+        assert_eq!(
+            staging.prepare(non_sql_text_owner, non_sql_text),
+            Err(StagingError::InvalidRequest)
+        );
+
+        // A SqlText submission under small_operational (max_copy_rows_bytes
+        // == 0) is rejected even for a tiny copy_rows payload: COPY requires
+        // a profile that explicitly enables it.
+        let disabled_owner = make_owner(43, 44);
+        let disabled = PrepareSubmission {
+            submission_kind: SubmissionKind::SqlText,
+            manifest_version: 0,
+            manifest: Vec::new(),
+            artifact_bytes: 0,
+            artifact_sha256: Sha256::digest([]).into(),
+            scope_version: 1,
+            requested_scope: requested_scope_fixture(),
+            parameter_bytes: 0,
+            parameter_sha256: Sha256::digest([]).into(),
+            sql_data_bytes: 4,
+            sql_data_sha256: Sha256::digest(b"copy").into(),
+            copy_rows_bytes: 4,
+            copy_rows_sha256: Sha256::digest(b"abcd").into(),
+            deadline_ms: 30_000,
+            workload_profile_id: crate::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
+            workload_profile: crate::workload_profile::WorkloadProfileLimits::small_operational(),
+        };
+        assert_eq!(
+            staging.prepare(disabled_owner, disabled),
+            Err(StagingError::InvalidRequest)
+        );
+
+        // The same shape succeeds under bulk_load, and the copy_rows chunk
+        // round-trips through upload/seal like any other channel.
+        let enabled_owner = make_owner(45, 46);
+        let enabled = PrepareSubmission {
+            submission_kind: SubmissionKind::SqlText,
+            manifest_version: 0,
+            manifest: Vec::new(),
+            artifact_bytes: 0,
+            artifact_sha256: Sha256::digest([]).into(),
+            scope_version: 1,
+            requested_scope: requested_scope_fixture(),
+            parameter_bytes: 0,
+            parameter_sha256: Sha256::digest([]).into(),
+            sql_data_bytes: 4,
+            sql_data_sha256: Sha256::digest(b"copy").into(),
+            copy_rows_bytes: 4,
+            copy_rows_sha256: Sha256::digest(b"abcd").into(),
+            deadline_ms: 30_000,
+            workload_profile_id: crate::workload_profile::BULK_LOAD_PROFILE_ID,
+            workload_profile: crate::workload_profile::WorkloadProfileLimits::bulk_load(),
+        };
+        let reservation = staging.prepare(enabled_owner, enabled).unwrap();
+        assert_eq!(reservation.copy_rows_next_offset, 0);
+        staging
+            .upload_chunk(
+                enabled_owner,
+                reservation.invocation_id,
+                ChunkKind::SqlData,
+                0,
+                b"copy",
+            )
+            .unwrap();
+        staging
+            .upload_chunk(
+                enabled_owner,
+                reservation.invocation_id,
+                ChunkKind::CopyRows,
+                0,
+                b"abcd",
+            )
+            .unwrap();
+        staging.seal(enabled_owner, reservation.invocation_id).unwrap();
     }
 
     #[test]

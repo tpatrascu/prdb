@@ -184,7 +184,7 @@ pub fn run_autocommit_sql_with_timing(
     outcome_result.map(|outcome| (outcome, timing))
 }
 
-fn reconcile_uncertain_start(
+pub(crate) fn reconcile_uncertain_start(
     address: SocketAddr,
     token_id: [u8; 16],
     master_secret: &Zeroizing<[u8; TOKEN_SECRET_BYTES]>,
@@ -239,7 +239,9 @@ fn reconcile_uncertain_start(
     }
 }
 
-fn drain_to_terminal(started: &mut StartedInvocation<'_>) -> Result<AutocommitOutcome, String> {
+pub(crate) fn drain_to_terminal(
+    started: &mut StartedInvocation<'_>,
+) -> Result<AutocommitOutcome, String> {
     loop {
         match started.next_event().map_err(|error| error.to_string())? {
             Some(ClientResultEvent::Data(_)) => continue,

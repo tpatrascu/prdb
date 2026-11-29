@@ -135,6 +135,7 @@ pub struct PreparedExecutor {
     optimizer_command: Option<Command>,
     parameters: Option<File>,
     sql_data: Option<File>,
+    copy_rows_data: Option<File>,
     #[allow(dead_code)]
     profile_file: Option<File>,
     cgroup: Option<WorkerCgroup>,
@@ -862,6 +863,7 @@ fn prepare_executor(
             optimizer_command,
             parameters,
             sql_data,
+            copy_rows_data,
             profile_file,
             artifact_directory,
         )) => Ok(PreparedExecutor {
@@ -869,6 +871,7 @@ fn prepare_executor(
             optimizer_command: Some(optimizer_command),
             parameters: Some(parameters),
             sql_data: Some(sql_data),
+            copy_rows_data: Some(copy_rows_data),
             profile_file: Some(profile_file),
             cgroup: Some(cgroup),
             artifact_directory: Some(artifact_directory),
@@ -893,6 +896,7 @@ impl PreparedExecutor {
         self.artifact_directory.take();
         self.parameters.take();
         self.sql_data.take();
+        self.copy_rows_data.take();
         cleanup_error
     }
 
@@ -917,6 +921,7 @@ impl PreparedExecutor {
             Ok(child) => {
                 self.parameters.take();
                 self.sql_data.take();
+        self.copy_rows_data.take();
                 let channels = self
                     .worker_channels
                     .take()
@@ -959,6 +964,7 @@ impl Drop for PreparedExecutor {
         self.artifact_directory.take();
         self.parameters.take();
         self.sql_data.take();
+        self.copy_rows_data.take();
         self.worker_channels.take();
         self.spill_session.take();
     }
@@ -971,7 +977,7 @@ fn build_command(
     spill_enabled: bool,
     config: &ExecutorLaunchConfig,
     profile: &crate::workload_profile::WorkloadProfileLimits,
-) -> io::Result<(Command, Command, File, File, File, PrivateArtifactDirectory)> {
+) -> io::Result<(Command, Command, File, File, File, File, PrivateArtifactDirectory)> {
     let executor_path = config.executor_path.canonicalize()?;
     if !executor_path.is_file() {
         return Err(io::Error::new(
@@ -989,6 +995,7 @@ fn build_command(
     )?;
     let parameters = create_sealed_memfd(c"prdb-query-parameters", submission.parameters())?;
     let sql_data = create_sealed_memfd(c"prdb-query-sql-data", submission.sql_data())?;
+    let copy_rows = create_sealed_memfd(c"prdb-query-copy-rows", submission.copy_rows())?;
     let profile_bytes = profile.encode();
     let profile_file = create_sealed_memfd(c"prdb-query-profile", &profile_bytes)?;
     let optimizer_path = config.optimizer_path.canonicalize()?;
@@ -1047,6 +1054,8 @@ fn build_command(
         .arg(config.max_total_result_bytes.to_string())
         .arg("--max-sql-index-probe-candidates")
         .arg(config.max_sql_index_probe_candidates.to_string())
+        .arg("--copy-rows-fd")
+        .arg(copy_rows.as_raw_fd().to_string())
         .arg("--profile-fd")
         .arg(profile_file.as_raw_fd().to_string())
         .stdin(Stdio::null())
@@ -1055,6 +1064,7 @@ fn build_command(
     let mut inherited_fds = vec![
         parameters.as_raw_fd(),
         sql_data.as_raw_fd(),
+        copy_rows.as_raw_fd(),
         profile_file.as_raw_fd(),
         planner_fd,
         executor_fd,
@@ -1094,6 +1104,7 @@ fn build_command(
         optimizer_command,
         parameters,
         sql_data,
+        copy_rows,
         profile_file,
         artifact_directory,
     ))
@@ -1577,6 +1588,15 @@ fn launch_on_prewarmed_worker<T, E>(
                 })
             },
         )?;
+        let copy_rows =
+            create_sealed_memfd(c"prdb-query-copy-rows", submission.copy_rows()).map_err(
+                |error| {
+                    ExecutorStartError::Launch(ExecutorLaunchError {
+                        launch_error: error,
+                        cleanup_error: None,
+                    })
+                },
+            )?;
         let profile_bytes = effective_profile.encode();
         let profile_file =
             create_sealed_memfd(c"prdb-query-profile", &profile_bytes).map_err(|error| {
@@ -1602,6 +1622,7 @@ fn launch_on_prewarmed_worker<T, E>(
             parameters.as_raw_fd(),
             sql_data.as_raw_fd(),
             profile_file.as_raw_fd(),
+            copy_rows.as_raw_fd(),
         ];
         if spill_session.is_some() {
             fds.push(spill_fd);

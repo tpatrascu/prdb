@@ -303,7 +303,11 @@ impl ClientConnectionSession {
         if request.response_sequence != 0
             || !matches!(
                 request.kind,
-                4 | 5 | 12 | CLIENT_SDK_LIBRARY_CHUNK_KIND | CLIENT_SQL_DATA_CHUNK_KIND
+                4 | 5
+                    | 12
+                    | CLIENT_SDK_LIBRARY_CHUNK_KIND
+                    | CLIENT_SQL_DATA_CHUNK_KIND
+                    | CLIENT_COPY_ROWS_CHUNK_KIND
             )
         {
             return Err(ClientSessionError::UnsupportedRequest);
@@ -350,6 +354,7 @@ impl ClientConnectionSession {
             4 => crate::supervisor::ChunkKind::Artifact,
             5 => crate::supervisor::ChunkKind::Parameters,
             CLIENT_SQL_DATA_CHUNK_KIND => crate::supervisor::ChunkKind::SqlData,
+            CLIENT_COPY_ROWS_CHUNK_KIND => crate::supervisor::ChunkKind::CopyRows,
             _ => unreachable!("chunk kind was checked"),
         };
         let next_offset = staging
@@ -425,6 +430,8 @@ impl ClientConnectionSession {
                     parameter_sha256: prepare.parameter_sha256,
                     sql_data_bytes: prepare.sql_data_bytes,
                     sql_data_sha256: prepare.sql_data_sha256,
+                    copy_rows_bytes: prepare.copy_rows_bytes,
+                    copy_rows_sha256: prepare.copy_rows_sha256,
                     deadline_ms: prepare.deadline_ms,
                     workload_profile_id,
                     workload_profile,
@@ -481,11 +488,11 @@ impl ClientConnectionSession {
         let invocation_id = encode_lower_hex_id(reservation.invocation_id);
         let payload = if sealed {
             format!(
-                "{{\"invocation_id\":\"{invocation_id}\",\"artifact_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"parameter_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sql_data_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sealed\":true}}"
+                "{{\"invocation_id\":\"{invocation_id}\",\"artifact_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"parameter_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sql_data_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"copy_rows_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sealed\":true}}"
             )
         } else {
             format!(
-                "{{\"invocation_id\":\"{invocation_id}\",\"artifact_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"parameter_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sql_data_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES}}}"
+                "{{\"invocation_id\":\"{invocation_id}\",\"artifact_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"parameter_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"sql_data_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES},\"copy_rows_chunk_bytes\":{CLIENT_MAX_CHUNK_BYTES}}}"
             )
         };
         Ok(ClientFrame {
@@ -1135,7 +1142,11 @@ impl ClientConnectionSession {
         };
         match mode {
             ClientMode::Query => {
-                (3..=9).contains(&kind) || matches!(kind, 11 | CLIENT_SQL_DATA_CHUNK_KIND)
+                (3..=9).contains(&kind)
+                    || matches!(
+                        kind,
+                        11 | CLIENT_SQL_DATA_CHUNK_KIND | CLIENT_COPY_ROWS_CHUNK_KIND
+                    )
             }
             ClientMode::Control => {
                 (8..=10).contains(&kind) || matches!(kind, 11 | CLIENT_SDK_LIBRARY_CHUNK_KIND)

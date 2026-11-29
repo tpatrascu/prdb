@@ -1132,6 +1132,31 @@ pub fn decode_client_admin_command(
             Ok(ClientAdminCommand::PrepareTruncateTable { table_id })
         }
         Some("prepare")
+            if version == Some(1)
+                && operation.as_deref() == Some("statistics.refresh_table") =>
+        {
+            if operation_id.is_some() || seen.len() != 4 {
+                return Err(ClientControlError::UnknownKey);
+            }
+            let mut args = arguments.ok_or(ClientControlError::MissingKey)?;
+            let schema_name = args
+                .remove("schema_name")
+                .ok_or(ClientControlError::MissingKey)?;
+            let table_name = args
+                .remove("table_name")
+                .ok_or(ClientControlError::MissingKey)?;
+            if !args.is_empty()
+                || !is_canonical_admin_principal_name(&schema_name)
+                || !is_canonical_admin_principal_name(&table_name)
+            {
+                return Err(ClientControlError::InvalidPrepare);
+            }
+            Ok(ClientAdminCommand::PrepareRefreshTableStatistics {
+                schema_name,
+                table_name,
+            })
+        }
+        Some("prepare")
             if version == Some(1) && operation.as_deref() == Some("foreign_keys.drop") =>
         {
             if operation_id.is_some() || seen.len() != 4 {

@@ -9,7 +9,8 @@ use crate::credentials::TOKEN_SECRET_BYTES;
 use crate::submission_manifest::decode_manifest_v1;
 use crate::submission_scope::decode_requested_scope_v1;
 use crate::supervisor::{
-    MAX_MANIFEST_BYTES, MAX_PARAMETER_BYTES, MAX_SCOPE_BYTES, MAX_SQL_DATA_BYTES,
+    MAX_COPY_ROWS_BYTES, MAX_MANIFEST_BYTES, MAX_PARAMETER_BYTES, MAX_SCOPE_BYTES,
+    MAX_SQL_DATA_BYTES,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
@@ -580,6 +581,90 @@ impl SubmissionClient {
         Ok(invocation_id)
     }
 
+    /// Upload a `COPY ... FROM BINARY` statement's `sql_data` text alongside
+    /// its `CPY1` row payload (see `copy_rows.rs`) on a fourth, separately
+    /// admitted channel, and seal. `copy_rows` is never inlined into PREPARE
+    /// — unlike `sql_data`/`parameters`, it's expected to be large — so this
+    /// always takes the chunked PREPARE/upload/SEAL path. COPY carries no
+    /// `$N` parameters, so there is no `parameters` upload here.
+    pub fn upload_sql_text_with_copy_rows_and_seal(
+        &mut self,
+        requested_scope: &[u8],
+        sql_data: &[u8],
+        copy_rows: &[u8],
+        deadline_ms: u64,
+    ) -> Result<[u8; 16], ClientSubmitError> {
+        if deadline_ms == 0
+            || sql_data.len() as u64 > MAX_SQL_DATA_BYTES
+            || copy_rows.len() as u64 > MAX_COPY_ROWS_BYTES
+            || requested_scope.is_empty()
+            || requested_scope.len() > MAX_SCOPE_BYTES
+        {
+            return Err(ClientSubmitError::InvalidPackage);
+        }
+        let empty_sha256: [u8; 32] = Sha256::digest([]).into();
+        let sql_data_hash: [u8; 32] = Sha256::digest(sql_data).into();
+        let copy_rows_hash: [u8; 32] = Sha256::digest(copy_rows).into();
+        let prepare = format!(
+            "{{\"submission_kind\":\"sql_text\",\"manifest_version\":0,\"manifest\":\"\",\"artifact_bytes\":\"0\",\"artifact_sha256\":\"{}\",\"parameter_bytes\":\"0\",\"parameter_sha256\":\"{}\",\"sql_data_bytes\":\"{}\",\"sql_data_sha256\":\"{}\",\"copy_rows_bytes\":\"{}\",\"copy_rows_sha256\":\"{}\",\"scope_version\":1,\"requested_scope\":\"{}\",\"deadline_ms\":\"{deadline_ms}\"}}",
+            lower_hex(&empty_sha256),
+            lower_hex(&empty_sha256),
+            sql_data.len(),
+            lower_hex(&sql_data_hash),
+            copy_rows.len(),
+            lower_hex(&copy_rows_hash),
+            encode_base64(requested_scope),
+        );
+        let response = self.exchange(3, prepare.into_bytes())?;
+        let fields = parse_flat_response(&response.payload)?;
+        let invocation_id = fields
+            .get("invocation_id")
+            .and_then(ResponseValue::as_string)
+            .and_then(decode_hex_array::<16>)
+            .ok_or(ClientSubmitError::InvalidResponse)?;
+        let sql_data_chunk_bytes = fields
+            .get("sql_data_chunk_bytes")
+            .and_then(ResponseValue::as_number)
+            .filter(|bytes| (1..=self.max_chunk_bytes as u64).contains(bytes))
+            .ok_or(ClientSubmitError::InvalidResponse)? as usize;
+        let copy_rows_chunk_bytes = fields
+            .get("copy_rows_chunk_bytes")
+            .and_then(ResponseValue::as_number)
+            .filter(|bytes| (1..=self.max_chunk_bytes as u64).contains(bytes))
+            .ok_or(ClientSubmitError::InvalidResponse)? as usize;
+        // artifact_chunk_bytes/parameter_chunk_bytes are still advertised for
+        // the shared PREPARE response shape, but no artifact or parameter
+        // chunk is ever uploaded here.
+        if fields.len() != 5
+            || !fields.contains_key("artifact_chunk_bytes")
+            || !fields.contains_key("parameter_chunk_bytes")
+        {
+            return Err(ClientSubmitError::InvalidResponse);
+        }
+
+        self.upload_chunks(
+            crate::client_protocol::CLIENT_SQL_DATA_CHUNK_KIND,
+            invocation_id,
+            sql_data,
+            sql_data_chunk_bytes,
+        )?;
+        if !copy_rows.is_empty() {
+            self.upload_chunks(
+                crate::client_protocol::CLIENT_COPY_ROWS_CHUNK_KIND,
+                invocation_id,
+                copy_rows,
+                copy_rows_chunk_bytes,
+            )?;
+        }
+        let seal_payload = format!("{{\"invocation_id\":\"{}\"}}", lower_hex(&invocation_id));
+        let sealed = self.exchange(6, seal_payload.into_bytes())?;
+        let fields = parse_flat_response(&sealed.payload)?;
+        if fields.len() != 1 || take_string(&fields, "state").as_deref() != Some("prepared") {
+            return Err(ClientSubmitError::InvalidResponse);
+        }
+        Ok(invocation_id)
+    }
+
     pub(super) fn upload_and_seal_bound(
         &mut self,
         package_dir: &std::path::Path,
@@ -886,6 +971,7 @@ impl SubmissionClient {
                 | 12
                 | crate::client_protocol::CLIENT_SDK_LIBRARY_CHUNK_KIND
                 | crate::client_protocol::CLIENT_SQL_DATA_CHUNK_KIND
+                | crate::client_protocol::CLIENT_COPY_ROWS_CHUNK_KIND
         ) {
             self.max_chunk_bytes.saturating_add(24)
         } else {

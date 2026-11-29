@@ -36,13 +36,17 @@ int32_t prdb_sdk_sql_run_v1(
     uint32_t schema_len, const uint8_t *sql, uint64_t sql_len,
     const uint8_t *parameters, uint64_t parameters_len);
 
-/* Runs one supported row/grouped/joined SELECT or DML statement. INSERT v3,
- * UPDATE v1, and DELETE v1 use bounded mutation APIs; SELECT input is
- * delegated to the SELECT entry point. Errors latch statement failure. */
+/* Runs one supported row/grouped/joined SELECT or DML statement, or a COPY
+ * bulk-load statement when `copy_rows_data` is non-null (checked before the
+ * INSERT/UPDATE/DELETE trial-parse cascade, since COPY is an unambiguous
+ * leading keyword). INSERT v3, UPDATE v1, and DELETE v1 use bounded mutation
+ * APIs; SELECT input is delegated to the SELECT entry point. Errors latch
+ * statement failure. */
 int32_t prdb_sdk_sql_run_statement_v1(
     const prdb_host_api_v1 *host, const uint8_t *schema,
     uint32_t schema_len, const uint8_t *sql, uint64_t sql_len,
-    const uint8_t *parameters, uint64_t parameters_len);
+    const uint8_t *parameters, uint64_t parameters_len,
+    const uint8_t *copy_rows_data, uint64_t copy_rows_data_len);
 
 /* ABI v6 statement dispatcher. When spill is configured, ordered row SELECTs,
  * supported COUNT(*) GROUP BY shapes, and alias-aware JOINs use the trusted

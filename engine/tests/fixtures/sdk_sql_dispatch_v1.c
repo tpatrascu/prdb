@@ -371,7 +371,7 @@ static int test_statement_dispatch_routes_supported_dml(void) {
         const char *sql = statements[index];
         int32_t status = prdb_sdk_sql_run_statement_v1(
             &host, (const uint8_t *)"public", 6, (const uint8_t *)sql,
-            strlen(sql), NULL, 0);
+            strlen(sql), NULL, 0, NULL, 0);
         if (status != PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR ||
             context.planner_calls != index + 1 ||
             context.failure_calls != index + 1) {
@@ -404,7 +404,7 @@ static int test_dispatch_insert_normalizes_signed_parameter(void) {
         context.executor_reply, 6, 0x22);
     return prdb_sdk_sql_run_statement_v1(
                &host, (const uint8_t *)"app", 3, sql, sizeof(sql) - 1,
-               parameters, sizeof(parameters)) != PRDB_SDK_SQL_DISPATCH_OK ||
+               parameters, sizeof(parameters), NULL, 0) != PRDB_SDK_SQL_DISPATCH_OK ||
            context.insert_calls != 1 || context.failure_calls != 0;
 }
 
@@ -432,7 +432,7 @@ static int test_dispatch_grouped_select_emits_sqlr(void) {
     host.statement_failure = count_statement_failure;
     if (prdb_sdk_sql_run_statement_v1(
             &host, (const uint8_t *)"app", 3, sql, sizeof(sql) - 1,
-            NULL, 0) != PRDB_SDK_SQL_DISPATCH_OK ||
+            NULL, 0, NULL, 0) != PRDB_SDK_SQL_DISPATCH_OK ||
         context.planner_calls != 1 || context.failure_calls != 0 ||
         context.result_calls != 1 || context.result_len < 8 ||
         memcmp(context.result_bytes, "SQLR", 4) != 0) return 1;
@@ -508,7 +508,7 @@ static int test_dispatch_single_key_grouped_select_emits_sqlr(
     host.statement_failure = count_statement_failure;
     if (prdb_sdk_sql_run_statement_v1(
             &host, (const uint8_t *)"app", 3, sql, sql_len,
-            NULL, 0) != PRDB_SDK_SQL_DISPATCH_OK ||
+            NULL, 0, NULL, 0) != PRDB_SDK_SQL_DISPATCH_OK ||
         context.planner_calls != 1 || context.failure_calls != 0 ||
         context.result_calls != 1 || context.result_len < 8 ||
         memcmp(context.result_bytes, "SQLR", 4) != 0) return 1;
@@ -606,7 +606,7 @@ static int test_grouped_parameter_metadata(void) {
         int32_t status = prdb_sdk_sql_run_statement_v1(
             &host, (const uint8_t *)"app", 3,
             (const uint8_t *)cases[index].sql, strlen(cases[index].sql),
-            parameters, 20 + parameters[19]);
+            parameters, 20 + parameters[19], NULL, 0);
         uint32_t scans = cases[index].accepted && cases[index].sql != where_sql;
         uint32_t rows = scans && cases[index].sql != having_sql;
         if (status != (cases[index].accepted ? PRDB_SDK_SQL_DISPATCH_OK
@@ -665,7 +665,7 @@ static int test_join_parameter_metadata(void) {
         }
         int32_t status = prdb_sdk_sql_run_statement_v1(
             &host, (const uint8_t *)"app", 3, sql, sql_len,
-            parameters, 20 + parameters[19]);
+            parameters, 20 + parameters[19], NULL, 0);
         if (status != (cases[index].accepted ? PRDB_SDK_SQL_DISPATCH_OK
                                             : PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR) ||
             context.failure_calls != (uint32_t)!cases[index].accepted ||
@@ -710,7 +710,7 @@ static int test_dispatch_filtered_join_emits_sqlr(void) {
     host.statement_failure = count_statement_failure;
     status = prdb_sdk_sql_run_statement_v1(
             &host, (const uint8_t *)"app", 3, sql, sizeof(sql) - 1,
-            parameters, sizeof(parameters));
+            parameters, sizeof(parameters), NULL, 0);
     if (status != PRDB_SDK_SQL_DISPATCH_OK ||
         context.planner_calls != 4 || context.failure_calls != 0 ||
         context.join_open_calls != 2 || context.result_calls != 1 ||
@@ -790,7 +790,7 @@ static int test_dispatch_single_key_join_emits_sqlr(void) {
     host.statement_failure = count_statement_failure;
     if (prdb_sdk_sql_run_statement_v1(
             &host, (const uint8_t *)"app", 3, sql, sizeof(sql) - 1,
-            NULL, 0) != PRDB_SDK_SQL_DISPATCH_OK ||
+            NULL, 0, NULL, 0) != PRDB_SDK_SQL_DISPATCH_OK ||
         context.planner_calls != 2 || context.failure_calls != 0 ||
         context.join_resolve_calls != 2 || context.join_open_calls != 2 ||
         context.result_calls != 1 || context.result_len < 8 ||
@@ -901,7 +901,7 @@ static int test_dispatch_bounds_query_heap(void) {
 }
 
 int main(void) {
-    if (prdb_sdk_sql_run_statement_v1(NULL, NULL, 0, NULL, 0, NULL, 0) !=
+    if (prdb_sdk_sql_run_statement_v1(NULL, NULL, 0, NULL, 0, NULL, 0, NULL, 0) !=
         PRDB_SDK_SQL_DISPATCH_INVALID_ARGUMENT) {
         fputs("interactive statement dispatcher accepted an invalid host\n", stderr);
         return 1;

@@ -164,6 +164,10 @@ pub struct ClientPrepare {
     pub parameter_sha256: [u8; 32],
     pub sql_data_bytes: u64,
     pub sql_data_sha256: [u8; 32],
+    /// Non-zero only for a `COPY ... FROM BINARY` invocation's bound row
+    /// payload; always zero (and uploaded via no chunks) otherwise.
+    pub copy_rows_bytes: u64,
+    pub copy_rows_sha256: [u8; 32],
     pub scope_version: u32,
     pub requested_scope: Vec<u8>,
     pub deadline_ms: u64,
@@ -218,6 +222,10 @@ pub(super) enum PendingAdminAction {
     },
     TruncateTable {
         table_id: [u8; 16],
+    },
+    RefreshTableStatistics {
+        schema_name: String,
+        table_name: String,
     },
     DropForeignKey {
         foreign_key_id: [u8; 16],
@@ -747,6 +755,10 @@ pub enum ClientAdminCommand {
     },
     PrepareTruncateTable {
         table_id: [u8; 16],
+    },
+    PrepareRefreshTableStatistics {
+        schema_name: String,
+        table_name: String,
     },
     PrepareDropForeignKey {
         foreign_key_id: [u8; 16],

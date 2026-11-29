@@ -56,6 +56,17 @@ pub(super) const MAX_INDEX_DDL_ENTRIES_PER_COMMIT: usize = 65_536;
 pub(super) const MAX_INDEX_DDL_BYTES_PER_COMMIT: usize = 64 * 1024 * 1024;
 pub(super) const MAX_NOT_NULL_VALIDATION_ROWS_PER_COMMIT: usize = 65_536;
 pub(super) const MAX_CHECK_VALIDATION_EVALUATIONS_PER_COMMIT: usize = 65_536;
+/// Target rows/bytes per COPY chunk (one client-issued `COPY` invocation /
+/// one commit), sized like `MAX_INDEX_DDL_ROWS_PER_COMMIT`/
+/// `MAX_INDEX_DDL_BYTES_PER_COMMIT` and kept at or below
+/// `MAX_FOREIGN_KEY_ROW_VISITS_PER_COMMIT`/
+/// `MAX_CHECK_VALIDATION_EVALUATIONS_PER_COMMIT` so one COPY chunk's
+/// commit-time FK/CHECK validation never itself exceeds those shared
+/// per-commit ceilings. `engine/src/copy_client.rs::run_copy` uses these to
+/// size chunks; nothing here bypasses the authoritative per-invocation
+/// `max_rows`/`max_bytes` admission ceiling the supervisor already enforces.
+pub(super) const MAX_COPY_ROWS_PER_COMMIT: usize = 65_536;
+pub(super) const MAX_COPY_BYTES_PER_COMMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RowWrite {

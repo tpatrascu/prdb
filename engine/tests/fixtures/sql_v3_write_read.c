@@ -1077,7 +1077,7 @@ static int32_t run_write_read_fixture(
         mismatched_parameter[13] = 1;
         status = prdb_sdk_sql_run_statement_v1(
             host, schema, sizeof(schema) - 1, join_sql, sizeof(join_sql) - 1,
-            mismatched_parameter, sizeof(mismatched_parameter));
+            mismatched_parameter, sizeof(mismatched_parameter), NULL, 0);
         /* Catch the bind error so only the host latch can abort on success. */
         if (status == PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR) return 0;
         static const uint8_t message[] = "fixture-error-join-parameter-scale";
@@ -1092,7 +1092,7 @@ static int32_t run_write_read_fixture(
         status = prdb_sdk_sql_run_statement_v1(
             host, schema, sizeof(schema) - 1, single_key_having_sql,
             sizeof(single_key_having_sql) - 1, mismatched_parameter,
-            sizeof(mismatched_parameter));
+            sizeof(mismatched_parameter), NULL, 0);
         /* Catch the bind error so only the host latch can abort on success. */
         if (status == PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR) return 0;
         static const uint8_t message[] = "fixture-error-grouped-parameter-scale";
@@ -1631,7 +1631,7 @@ static int32_t run_write_read_fixture(
                 "ORDER BY left_key LIMIT 1";
             status = prdb_sdk_sql_run_statement_v1(
                 host, schema, sizeof(schema) - 1, null_having_sql,
-                sizeof(null_having_sql) - 1, NULL, 0);
+                sizeof(null_having_sql) - 1, NULL, 0, NULL, 0);
             if (status != PRDB_SDK_SQL_DISPATCH_OK) {
                 static const uint8_t message[] = "fixture-error-null-having";
                 return report_failure(host, message, sizeof(message) - 1);
@@ -1640,7 +1640,7 @@ static int32_t run_write_read_fixture(
             status = prdb_sdk_sql_run_statement_v1(
                 host, schema, sizeof(schema) - 1, single_key_having_sql,
                 sizeof(single_key_having_sql) - 1, min_amount_parameter,
-                sizeof(min_amount_parameter));
+                sizeof(min_amount_parameter), NULL, 0);
             if (status != PRDB_SDK_SQL_DISPATCH_OK) {
                 static const uint8_t message[] = "fixture-error-single-key-having";
                 return report_failure(host, message, sizeof(message) - 1);
@@ -2337,7 +2337,7 @@ static int32_t run_write_read_fixture(
     status = prdb_sdk_sql_run_statement_v1(
         host, schema, sizeof(schema) - 1,
         select_composite_hidden_count_dispatch_sql,
-        sizeof(select_composite_hidden_count_dispatch_sql) - 1, NULL, 0);
+        sizeof(select_composite_hidden_count_dispatch_sql) - 1, NULL, 0, NULL, 0);
     if (status != PRDB_SDK_SQL_DISPATCH_OK) {
         static const uint8_t message[] =
             "fixture-error-composite-hidden-count-dispatch";
@@ -2455,7 +2455,7 @@ static int32_t run_write_read_fixture(
 
     status = prdb_sdk_sql_run_statement_v1(
         host, schema, sizeof(schema) - 1, select_join_sql,
-        sizeof(select_join_sql) - 1, NULL, 0);
+        sizeof(select_join_sql) - 1, NULL, 0, NULL, 0);
     if (status != PRDB_SDK_SQL_DISPATCH_OK) {
         static const uint8_t message[] = "fixture-error-inner-join";
         return report_failure(host, message, sizeof(message) - 1);
@@ -2590,7 +2590,7 @@ static int32_t run_write_read_fixture(
     status = prdb_sdk_sql_run_statement_v1(
         host, schema, sizeof(schema) - 1, select_filtered_composite_join_sql,
         sizeof(select_filtered_composite_join_sql) - 1,
-        filtered_join_parameter_block, sizeof(filtered_join_parameter_block));
+        filtered_join_parameter_block, sizeof(filtered_join_parameter_block), NULL, 0);
     if (status != PRDB_SDK_SQL_DISPATCH_OK) {
         static const uint8_t message[] = "fixture-error-filtered-inner-join";
         return report_failure(host, message, sizeof(message) - 1);

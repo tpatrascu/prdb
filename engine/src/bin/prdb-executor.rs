@@ -52,6 +52,10 @@ mod worker {
         sql_only: bool,
         parameters_fd: i32,
         sql_data_fd: i32,
+        /// The invocation's bound `CPY1` payload, if any (see
+        /// `copy_rows.rs`); always present but reads zero bytes for every
+        /// submission other than a `COPY ... FROM BINARY` invocation.
+        copy_rows_fd: i32,
         planner_fd: i32,
         executor_fd: i32,
         optimizer_fd: i32,
@@ -156,7 +160,7 @@ mod worker {
             iov_base: payload.as_mut_ptr().cast(),
             iov_len: payload.len(),
         };
-        let cmsg_space = unsafe { libc::CMSG_SPACE((4 * std::mem::size_of::<i32>()) as u32) };
+        let cmsg_space = unsafe { libc::CMSG_SPACE((5 * std::mem::size_of::<i32>()) as u32) };
         let mut cmsg_buf = vec![0u8; cmsg_space as usize];
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
@@ -238,7 +242,7 @@ mod worker {
             }
             cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
         }
-        let expected_fds = if has_spill_fd { 4 } else { 3 };
+        let expected_fds = if has_spill_fd { 5 } else { 4 };
         if received_fds.len() != expected_fds || received_fds.iter().any(|&fd| fd < 3) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -251,11 +255,12 @@ mod worker {
             parameters_fd: received_fds[0],
             sql_data_fd: received_fds[1],
             profile_fd: Some(received_fds[2]),
+            copy_rows_fd: received_fds[3],
             planner_fd: standby.planner_fd,
             executor_fd: standby.executor_fd,
             optimizer_fd: standby.optimizer_fd,
             result_fd: standby.result_fd,
-            spill_fd: if has_spill_fd { received_fds[3] } else { -1 },
+            spill_fd: if has_spill_fd { received_fds[4] } else { -1 },
             max_total_result_bytes,
             max_sql_index_probe_candidates,
         })
@@ -263,7 +268,7 @@ mod worker {
 
     fn parse_args(values: &[std::ffi::OsString]) -> Result<WorkerArgs, String> {
         let sql_only = values.first().is_some_and(|flag| flag == "--sql-library");
-        if (values.len() != 20 && values.len() != 22)
+        if (values.len() != 22 && values.len() != 24)
             || (values[0] != "--library" && values[0] != "--sql-library")
             || values[2] != "--parameters-fd"
             || values[4] != "--sql-data-fd"
@@ -274,9 +279,10 @@ mod worker {
             || values[14] != "--spill-fd"
             || values[16] != "--max-total-result-bytes"
             || values[18] != "--max-sql-index-probe-candidates"
-            || (values.len() == 22 && values[20] != "--profile-fd")
+            || values[20] != "--copy-rows-fd"
+            || (values.len() == 24 && values[22] != "--profile-fd")
         {
-            return Err("usage: prdb-executor (--library|--sql-library) ABSOLUTE_PATH --parameters-fd FD --sql-data-fd FD --planner-fd FD --executor-fd FD --optimizer-fd FD --result-fd FD --spill-fd FD --max-total-result-bytes N --max-sql-index-probe-candidates N [--profile-fd FD] (or --self-check)".to_owned());
+            return Err("usage: prdb-executor (--library|--sql-library) ABSOLUTE_PATH --parameters-fd FD --sql-data-fd FD --planner-fd FD --executor-fd FD --optimizer-fd FD --result-fd FD --spill-fd FD --max-total-result-bytes N --max-sql-index-probe-candidates N --copy-rows-fd FD [--profile-fd FD] (or --self-check)".to_owned());
         }
         let library = PathBuf::from(&values[1]);
         if !library.is_absolute() {
@@ -336,8 +342,14 @@ mod worker {
         {
             return Err("index candidate budget is outside the supported envelope".to_owned());
         }
+        let copy_rows_fd = values[21]
+            .to_str()
+            .ok_or_else(|| "copy rows descriptor is not UTF-8".to_owned())?
+            .parse::<i32>()
+            .map_err(|_| "invalid copy rows descriptor".to_owned())?;
         if parameters_fd < 3
             || sql_data_fd < 3
+            || copy_rows_fd < 3
             || planner_fd < 3
             || executor_fd < 3
             || optimizer_fd < 3
@@ -346,8 +358,8 @@ mod worker {
         {
             return Err("worker descriptors must be greater than stderr".to_owned());
         }
-        let profile_fd = if values.len() == 22 {
-            let fd = values[21]
+        let profile_fd = if values.len() == 24 {
+            let fd = values[23]
                 .to_str()
                 .ok_or_else(|| "profile descriptor is not UTF-8".to_owned())?
                 .parse::<i32>()
@@ -362,6 +374,7 @@ mod worker {
         let mut descriptors = vec![
             parameters_fd,
             sql_data_fd,
+            copy_rows_fd,
             planner_fd,
             executor_fd,
             optimizer_fd,
@@ -385,6 +398,7 @@ mod worker {
             sql_only,
             parameters_fd,
             sql_data_fd,
+            copy_rows_fd,
             planner_fd,
             executor_fd,
             optimizer_fd,
@@ -490,6 +504,7 @@ mod worker {
     struct PreparedInvocation {
         parameters: Vec<u8>,
         sql_data: Vec<u8>,
+        copy_rows: Vec<u8>,
         context: &'static CallbackContext,
     }
 
@@ -519,6 +534,11 @@ mod worker {
             profile.max_sql_data_bytes,
             "invocation SQL data exceeds the profile limit",
         )?;
+        let copy_rows = read_bounded_fd(
+            args.copy_rows_fd,
+            profile.max_copy_rows_bytes,
+            "invocation copy_rows payload exceeds the profile limit",
+        )?;
         let context = unsafe {
             CallbackContext::from_raw_fds(
                 args.planner_fd,
@@ -535,6 +555,7 @@ mod worker {
         Ok(PreparedInvocation {
             parameters,
             sql_data,
+            copy_rows,
             context,
         })
     }
@@ -632,6 +653,8 @@ mod worker {
                 statement.sql_len,
                 statement.parameters,
                 statement.parameters_len,
+                statement.copy_rows_data,
+                statement.copy_rows_data_len,
             )
         }
     }
@@ -664,13 +687,17 @@ mod worker {
             unsafe { std::mem::transmute(run_batch_address) };
 
         let prepared = prepare_invocation(&args)?;
-        let invocation = BorrowedInvocationV1::new(&prepared.parameters, &prepared.sql_data)
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid parameters or SQL data: {error:?}"),
-                )
-            })?;
+        let invocation = BorrowedInvocationV1::with_copy_rows(
+            &prepared.parameters,
+            &prepared.sql_data,
+            &prepared.copy_rows,
+        )
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid parameters, SQL data, or copy_rows payload: {error:?}"),
+            )
+        })?;
         let host = build_host_api(prepared.context);
         // SAFETY: both records follow the validated v1 ABI, and the batch
         // runner's callback matches the pinned statement-runner signature.

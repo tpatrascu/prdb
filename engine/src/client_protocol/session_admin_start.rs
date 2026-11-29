@@ -396,6 +396,23 @@ impl ClientConnectionSession {
                             .into_bytes(),
                         )
             }
+            PendingAdminAction::RefreshTableStatistics {
+                schema_name,
+                table_name,
+            } => {
+                let (table_id, _outcome) = storage
+                    .refresh_table_statistics_by_name(&schema_name, &table_name)
+                    .map_err(ClientSessionError::IdentityLifecycle)?;
+                self.json_response(
+                    request.request_id,
+                    format!(
+                        "{{\"operation_id\":\"{}\",\"outcome\":\"committed\",\"table_id\":\"{}\"}}",
+                        encode_lower_hex_id(operation_id),
+                        encode_lower_hex_id(table_id),
+                    )
+                    .into_bytes(),
+                )
+            }
             PendingAdminAction::TruncateTable { table_id } => {
                 let truncated = storage
                     .truncate_table(

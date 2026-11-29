@@ -1540,6 +1540,8 @@ mod tests {
                     parameter_sha256: parameter_digest,
                     sql_data_bytes: 0,
                     sql_data_sha256: Sha256::digest([]).into(),
+                    copy_rows_bytes: 0,
+                    copy_rows_sha256: Sha256::digest([]).into(),
                     deadline_ms: 30_000,
                     workload_profile_id: crate::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
                     workload_profile:

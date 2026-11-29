@@ -2773,6 +2773,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
             parameter_sha256: Sha256::digest([]).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 120_000,
             workload_profile_id: prdb_engine::workload_profile::LARGE_ANALYTICAL_PROFILE_ID,
             workload_profile: {
@@ -3083,6 +3085,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
                 parameter_sha256: Sha256::digest(ordered_parameter).into(),
                 sql_data_bytes: 0,
                 sql_data_sha256: Sha256::digest([]).into(),
+                copy_rows_bytes: 0,
+                copy_rows_sha256: Sha256::digest([]).into(),
                 deadline_ms: 30_000,
                 workload_profile_id: prdb_engine::workload_profile::LARGE_ANALYTICAL_PROFILE_ID,
                 workload_profile: {
@@ -4357,6 +4361,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
             parameter_sha256: Sha256::digest(cancellation_parameter).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 120_000,
             workload_profile_id: prdb_engine::workload_profile::LARGE_ANALYTICAL_PROFILE_ID,
             workload_profile: {
@@ -4437,6 +4443,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
                 parameter_sha256: Sha256::digest(cancellation_parameter).into(),
                 sql_data_bytes: 0,
                 sql_data_sha256: Sha256::digest([]).into(),
+                copy_rows_bytes: 0,
+                copy_rows_sha256: Sha256::digest([]).into(),
                 deadline_ms: 120_000,
                 workload_profile_id: prdb_engine::workload_profile::LARGE_ANALYTICAL_PROFILE_ID,
                 workload_profile: {
@@ -4523,6 +4531,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
             parameter_sha256: Sha256::digest([]).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 30_000,
             workload_profile_id: prdb_engine::workload_profile::LARGE_ANALYTICAL_PROFILE_ID,
             workload_profile: {
@@ -6588,6 +6598,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
                 parameter_sha256: Sha256::digest(aggregate_parameter).into(),
                 sql_data_bytes: 0,
                 sql_data_sha256: Sha256::digest([]).into(),
+                copy_rows_bytes: 0,
+                copy_rows_sha256: Sha256::digest([]).into(),
                 deadline_ms: 30_000,
                 workload_profile_id: prdb_engine::workload_profile::LARGE_ANALYTICAL_PROFILE_ID,
                 workload_profile: {
@@ -7013,6 +7025,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
                     parameter_sha256: Sha256::digest(redacted_parameter).into(),
                     sql_data_bytes: 0,
                     sql_data_sha256: Sha256::digest([]).into(),
+                    copy_rows_bytes: 0,
+                    copy_rows_sha256: Sha256::digest([]).into(),
                     deadline_ms: 30_000,
                     workload_profile_id: prdb_engine::workload_profile::LARGE_ANALYTICAL_PROFILE_ID,
                     workload_profile: {
@@ -7170,6 +7184,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
                 parameter_sha256: Sha256::digest(bigint_parameter).into(),
                 sql_data_bytes: 0,
                 sql_data_sha256: Sha256::digest([]).into(),
+                copy_rows_bytes: 0,
+                copy_rows_sha256: Sha256::digest([]).into(),
                 deadline_ms: 30_000,
                 workload_profile_id: prdb_engine::workload_profile::LARGE_ANALYTICAL_PROFILE_ID,
                 workload_profile: {
@@ -7597,6 +7613,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
             parameter_sha256: Sha256::digest(output_pressure_parameter).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 30_000,
             workload_profile_id: prdb_engine::workload_profile::LARGE_ANALYTICAL_PROFILE_ID,
             workload_profile: {
@@ -7776,6 +7794,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
             parameter_sha256: Sha256::digest(cancelled_output_parameter).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             scope_version: 1,
             requested_scope: requested_scope.clone(),
             deadline_ms: 30_000,
@@ -7941,6 +7961,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
             parameter_sha256: Sha256::digest(timed_out_output_parameter).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             scope_version: 1,
             requested_scope: requested_scope.clone(),
             deadline_ms: 30_000,
@@ -8105,6 +8127,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
                 parameter_sha256: Sha256::digest(failure_parameter).into(),
                 sql_data_bytes: 0,
                 sql_data_sha256: Sha256::digest([]).into(),
+                copy_rows_bytes: 0,
+                copy_rows_sha256: Sha256::digest([]).into(),
                 deadline_ms: 30_000,
                 workload_profile_id: prdb_engine::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
                 workload_profile:
@@ -8245,6 +8269,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
                 parameter_sha256: Sha256::digest(target_limit_parameter).into(),
                 sql_data_bytes: 0,
                 sql_data_sha256: Sha256::digest([]).into(),
+                copy_rows_bytes: 0,
+                copy_rows_sha256: Sha256::digest([]).into(),
                 deadline_ms: 30_000,
                 workload_profile_id: prdb_engine::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
                 workload_profile:
@@ -8377,6 +8403,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
             parameter_sha256: Sha256::digest(stage_failure_parameter).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 30_000,
             workload_profile_id: prdb_engine::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
             workload_profile:
@@ -8513,6 +8541,8 @@ pub(super) fn sandboxed_v3_sql_dml_sequence_is_visible_and_commits()
             parameter_sha256: Sha256::digest([]).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 30_000,
             workload_profile_id: prdb_engine::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
             workload_profile:

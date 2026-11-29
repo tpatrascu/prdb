@@ -1130,7 +1130,7 @@ fn dispatch_gateway_client_request_inner<'db>(
                 .payload
                 .split_first()
                 .ok_or(GatewayRequestError::InvalidPayload)?;
-            if !matches!(kind, 4 | 5 | 12 | 17 | 19 | 20) {
+            if !matches!(kind, 4 | 5 | 12 | 17 | 19 | 20 | 21) {
                 return Err(GatewayRequestError::InvalidPayload);
             }
             session
@@ -2404,6 +2404,8 @@ mod worker_result_event_tests {
                     parameter_sha256: Sha256::digest(parameters).into(),
                     sql_data_bytes: 0,
                     sql_data_sha256: Sha256::digest([]).into(),
+                    copy_rows_bytes: 0,
+                    copy_rows_sha256: Sha256::digest([]).into(),
                     deadline_ms: 1000,
                     workload_profile_id: crate::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
                     workload_profile:
@@ -2448,6 +2450,8 @@ mod worker_result_event_tests {
                     parameter_sha256: Sha256::digest(parameters).into(),
                     sql_data_bytes: 0,
                     sql_data_sha256: Sha256::digest([]).into(),
+                    copy_rows_bytes: 0,
+                    copy_rows_sha256: Sha256::digest([]).into(),
                     deadline_ms: 1000,
                     workload_profile_id: crate::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
                     workload_profile:
@@ -2652,6 +2656,8 @@ mod worker_result_event_tests {
                     parameter_sha256: Sha256::digest([]).into(),
                     sql_data_bytes: 0,
                     sql_data_sha256: Sha256::digest([]).into(),
+                    copy_rows_bytes: 0,
+                    copy_rows_sha256: Sha256::digest([]).into(),
                     deadline_ms: 30_000,
                     workload_profile_id: crate::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
                     workload_profile:

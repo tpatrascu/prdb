@@ -1,4 +1,5 @@
 #include "prdb_sdk_sql_dispatch_v1.h"
+#include "prdb_sdk_sql_copy_v1.h"
 #include "prdb_sdk_sql_dml_v1.h"
 #include "prdb_sdk_sql_exec_v1.h"
 #include "prdb_sdk_sql_order_v1.h"
@@ -1226,7 +1227,7 @@ static int32_t prdb_sdk_sql_run_v2(
     if (host->spill_request == NULL)
         return prdb_sdk_sql_run_statement_v1(
             host, schema, schema_len, sql, sql_len, parameters,
-            parameters_len);
+            parameters_len, NULL, 0);
     return sql_run_internal(host, host, schema, schema_len, sql,
                             sql_len, parameters, parameters_len);
 }
@@ -1348,7 +1349,9 @@ static int make_single_key_spill_join_sql(
 int32_t prdb_sdk_sql_run_statement_v1(
     const prdb_host_api_v1 *host, const uint8_t *schema,
     uint32_t schema_len, const uint8_t *sql, uint64_t sql_len,
-    const uint8_t *parameters, uint64_t parameters_len) {
+    const uint8_t *parameters, uint64_t parameters_len,
+    const uint8_t *copy_rows_data, uint64_t copy_rows_data_len) {
+    prdb_sdk_copy_v1 copy_statement = {0};
     prdb_sdk_insert_v1 insert_statement = {0};
     prdb_sdk_update_v1 update_statement = {0};
     prdb_sdk_delete_v1 delete_statement = {0};
@@ -1381,6 +1384,60 @@ int32_t prdb_sdk_sql_run_statement_v1(
         (parameters_len != 0 && parameters == NULL)) {
         return latch_sql_failure(host,
                                  PRDB_SDK_SQL_DISPATCH_INVALID_ARGUMENT);
+    }
+
+    /* COPY is a reserved, unambiguous leading keyword, so this check never
+     * misfires on INSERT/UPDATE/DELETE/SELECT text and is tried first
+     * (cheaper than the insert/update/delete trial-parse cascade below). */
+    if (prdb_sdk_sql_parse_copy_v1(sql, sql_len, &copy_statement,
+                                   sizeof(copy_statement), NULL) ==
+        PRDB_SDK_SQL_OK) {
+        uint8_t *copy_planner_response = (uint8_t *)dispatch_calloc(
+            1, SQL_DISPATCH_RESPONSE_BYTES, &allocated_heap_bytes);
+        uint8_t *copy_executor_response = (uint8_t *)dispatch_calloc(
+            1, SQL_DISPATCH_RESPONSE_BYTES, &allocated_heap_bytes);
+        uint8_t *copy_insert_request = (uint8_t *)dispatch_calloc(
+            1, PRDB_QUERY_MAX_IPC_REQUEST_BYTES, &allocated_heap_bytes);
+        prdb_sdk_sql_column_shape_v1 *copy_planner_columns =
+            (prdb_sdk_sql_column_shape_v1 *)dispatch_calloc(
+                PRDB_SDK_SQL_MAX_RELATION_COLUMNS,
+                sizeof(*copy_planner_columns), &allocated_heap_bytes);
+        prdb_sdk_sql_column_shape_v1 *copy_executor_columns =
+            (prdb_sdk_sql_column_shape_v1 *)dispatch_calloc(
+                PRDB_SDK_SQL_MAX_RELATION_COLUMNS,
+                sizeof(*copy_executor_columns), &allocated_heap_bytes);
+        /* COPY_CHUNK_ROWS from sql_copy_exec_v1.c; this buffer is reused
+         * across the whole copy_rows_data stream, not scaled by row count. */
+        prdb_sdk_executor_insert_value_v1 *copy_insert_values =
+            (prdb_sdk_executor_insert_value_v1 *)dispatch_calloc(
+                32 * PRDB_SDK_SQL_MAX_RELATION_COLUMNS,
+                sizeof(*copy_insert_values), &allocated_heap_bytes);
+        if (copy_planner_response == NULL || copy_executor_response == NULL ||
+            copy_insert_request == NULL || copy_planner_columns == NULL ||
+            copy_executor_columns == NULL || copy_insert_values == NULL) {
+            status = latch_sql_failure(host, PRDB_SDK_SQL_DISPATCH_RESOURCE_ERROR);
+        } else {
+            uint32_t copy_inserted_count = 0;
+            status = prdb_sdk_sql_execute_copy_v1(
+                host, schema, schema_len, sql, sql_len, copy_rows_data,
+                copy_rows_data_len, copy_planner_response,
+                SQL_DISPATCH_RESPONSE_BYTES, copy_executor_response,
+                SQL_DISPATCH_RESPONSE_BYTES, copy_insert_request,
+                PRDB_QUERY_MAX_IPC_REQUEST_BYTES, copy_planner_columns,
+                PRDB_SDK_SQL_MAX_RELATION_COLUMNS, copy_executor_columns,
+                PRDB_SDK_SQL_MAX_RELATION_COLUMNS, copy_insert_values,
+                32 * PRDB_SDK_SQL_MAX_RELATION_COLUMNS, &copy_inserted_count);
+            status = status == PRDB_SDK_SQL_EXEC_OK
+                         ? PRDB_SDK_SQL_DISPATCH_OK
+                         : PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR;
+        }
+        free(copy_planner_response);
+        free(copy_executor_response);
+        free(copy_insert_request);
+        free(copy_planner_columns);
+        free(copy_executor_columns);
+        free(copy_insert_values);
+        return status;
     }
 
     parse_status = prdb_sdk_sql_parse_insert_v1(
@@ -1589,7 +1646,7 @@ int32_t prdb_sdk_sql_run_statement_v2(
     if (host->spill_request == NULL)
         return prdb_sdk_sql_run_statement_v1(
             host, schema, schema_len, sql, sql_len, parameters,
-            parameters_len);
+            parameters_len, NULL, 0);
     if (sql != NULL &&
         prdb_sdk_sql_parse_select_v1(
             sql, sql_len, &ordered_join_statement,
@@ -1643,7 +1700,7 @@ int32_t prdb_sdk_sql_run_statement_v2(
     }
     return prdb_sdk_sql_run_statement_v1(
         host, schema, schema_len, sql, sql_len, parameters,
-        parameters_len);
+        parameters_len, NULL, 0);
 }
 
 int32_t prdb_sdk_sql_run_statement_optimizer_v1(

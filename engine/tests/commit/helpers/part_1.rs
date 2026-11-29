@@ -494,6 +494,8 @@ pub fn run_sandboxed_forged_handle_client(
             parameter_sha256: Sha256::digest([]).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 30_000,
             workload_profile_id: prdb_engine::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
             workload_profile:

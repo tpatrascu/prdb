@@ -304,7 +304,7 @@ static void run_sql_ok(mock_ctx *ctx, const prdb_host_api_v1 *host,
     ctx->failure_latched = 0;
     int32_t st = prdb_sdk_sql_run_statement_v1(
         host, (const uint8_t *)"bench", 5, (const uint8_t *)sql, strlen(sql),
-        NULL, 0);
+        NULL, 0, NULL, 0);
     if (st != PRDB_SDK_SQL_DISPATCH_OK || ctx->failure_latched != 0) {
         fprintf(stderr, "SQL FAILED (st=%d): %s\n", st, sql);
         assert(0);

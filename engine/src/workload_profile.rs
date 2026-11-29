@@ -7,12 +7,13 @@ use crate::query_abi::{
 };
 
 pub const WORKLOAD_PROFILE_LIMITS_VERSION: u32 = 1;
-pub const WORKLOAD_PROFILE_PAYLOAD_BYTES: usize = 332;
+pub const WORKLOAD_PROFILE_PAYLOAD_BYTES: usize = 356;
 
 pub const BUILTIN_SMALL_OPERATIONAL_CODE: u16 = 4;
 pub const BUILTIN_LARGE_OPERATIONAL_CODE: u16 = 5;
 pub const BUILTIN_SMALL_ANALYTICAL_CODE: u16 = 6;
 pub const BUILTIN_LARGE_ANALYTICAL_CODE: u16 = 7;
+pub const BUILTIN_BULK_LOAD_CODE: u16 = 8;
 
 pub const fn builtin_workload_profile_id(code: u16) -> [u8; 16] {
     let mut id = [0x80; 16];
@@ -28,6 +29,7 @@ pub const SMALL_ANALYTICAL_PROFILE_ID: [u8; 16] =
     builtin_workload_profile_id(BUILTIN_SMALL_ANALYTICAL_CODE);
 pub const LARGE_ANALYTICAL_PROFILE_ID: [u8; 16] =
     builtin_workload_profile_id(BUILTIN_LARGE_ANALYTICAL_CODE);
+pub const BULK_LOAD_PROFILE_ID: [u8; 16] = builtin_workload_profile_id(BUILTIN_BULK_LOAD_CODE);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkloadProfileError {
@@ -124,6 +126,18 @@ pub struct WorkloadProfileLimits {
     pub interactive_txn_max_packages: u32,
     pub interactive_txn_max_rows: u64,
     pub interactive_txn_max_write_bytes: u64,
+
+    /// Ceiling on one COPY invocation's uploaded `copy_rows` payload. Zero
+    /// in every builtin interactive/analytical tier — COPY requires a
+    /// dedicated bulk-load profile that sets this explicitly.
+    pub max_copy_rows_bytes: u64,
+    /// Target rows/bytes per COPY chunk that `copy_client::run_copy` sizes
+    /// its uploads to, mirroring `commit::MAX_COPY_ROWS_PER_COMMIT`/
+    /// `MAX_COPY_BYTES_PER_COMMIT`. Advisory only — the supervisor's
+    /// existing per-invocation `max_rows`/`max_bytes` admission ceiling is
+    /// still the authoritative enforcement.
+    pub copy_chunk_max_rows: u64,
+    pub copy_chunk_max_write_bytes: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -203,6 +217,9 @@ impl WorkloadProfileLimits {
             interactive_txn_max_packages: 32,
             interactive_txn_max_rows: 4_096,
             interactive_txn_max_write_bytes: 4 * 1024 * 1024,
+            max_copy_rows_bytes: 0,
+            copy_chunk_max_rows: 0,
+            copy_chunk_max_write_bytes: 0,
         }
     }
 
@@ -273,6 +290,9 @@ impl WorkloadProfileLimits {
             interactive_txn_max_packages: 128,
             interactive_txn_max_rows: 65_536,
             interactive_txn_max_write_bytes: 64 * 1024 * 1024,
+            max_copy_rows_bytes: 0,
+            copy_chunk_max_rows: 0,
+            copy_chunk_max_write_bytes: 0,
         }
     }
 
@@ -343,6 +363,9 @@ impl WorkloadProfileLimits {
             interactive_txn_max_packages: 64,
             interactive_txn_max_rows: 65_536,
             interactive_txn_max_write_bytes: 64 * 1024 * 1024,
+            max_copy_rows_bytes: 0,
+            copy_chunk_max_rows: 0,
+            copy_chunk_max_write_bytes: 0,
         }
     }
 
@@ -413,6 +436,88 @@ impl WorkloadProfileLimits {
             interactive_txn_max_packages: 64,
             interactive_txn_max_rows: 262_144,
             interactive_txn_max_write_bytes: 256 * 1024 * 1024,
+            max_copy_rows_bytes: 0,
+            copy_chunk_max_rows: 0,
+            copy_chunk_max_write_bytes: 0,
+        }
+    }
+
+    /// For admin/ops principals running `COPY` bulk loads: a long deadline
+    /// (loads run for minutes, not seconds) and a large `max_copy_rows_bytes`
+    /// upload ceiling, with `copy_chunk_max_rows`/`copy_chunk_max_write_bytes`
+    /// matching `commit::MAX_COPY_ROWS_PER_COMMIT`/`MAX_COPY_BYTES_PER_COMMIT`.
+    /// Every other builtin tier leaves COPY disabled (`max_copy_rows_bytes:
+    /// 0`) — this is the one profile that enables it.
+    pub const fn bulk_load() -> Self {
+        Self {
+            cpu_quota_micros: 400_000,
+            cpu_period_micros: 100_000,
+            memory_max_bytes: 512 * 1024 * 1024,
+            max_processes: 32,
+
+            max_parameter_bytes: MAX_PARAMETER_BYTES,
+            max_sql_data_bytes: MAX_SQL_DATA_BYTES,
+            max_ipc_request_bytes: MAX_IPC_REQUEST_BYTES,
+            max_ipc_response_bytes: MAX_IPC_RESPONSE_BYTES,
+            max_result_chunk_bytes: MAX_RESULT_CHUNK_BYTES,
+            max_total_result_bytes: 4 * 1024 * 1024,
+            max_executor_requests: 65_536,
+            max_planner_requests: 256,
+            max_optimizer_requests: 256,
+
+            max_sql_index_probe_candidates: 1_024,
+            max_authorized_index_range_bytes: 16 * 1024 * 1024,
+            max_invocation_scan_work: 131_072,
+            max_planner_estimate_requests: 64,
+            max_planner_estimate_candidates: 65_536,
+            max_deadline_ms: 3_600_000,
+
+            spill_max_bytes: 0,
+            spill_max_io_bytes: 0,
+            spill_max_streams: 0,
+            spill_max_operations: 0,
+            spill_max_response_bytes: 0,
+
+            max_artifact_bytes: 64 * 1024 * 1024,
+            max_manifest_bytes: 16 * 1024,
+            max_scope_bytes: 8 * 1024,
+            max_chunk_bytes: 256 * 1024,
+            max_principal_reserved_bytes: 512 * 1024 * 1024,
+            max_live_reservations_per_principal: 16,
+            max_pending_per_principal: 16,
+            max_active_per_principal: 8,
+            max_active_for_profile: 16,
+            reservation_ttl_ms: 3_600_000,
+
+            sql_max_query_bytes: 64 * 1024,
+            sql_max_projection_columns: 128,
+            sql_max_predicate_nodes: 128,
+            sql_max_expression_depth: 32,
+            sql_max_group_keys: 8,
+            sql_max_join_keys: 8,
+            sql_max_order_keys: 9,
+            sql_max_in_values: 128,
+            sql_max_limit: 100_000,
+            sql_batch_max_statements: 64,
+            sql_dispatch_max_heap_bytes: 32 * 1024 * 1024,
+            sql_exec_max_scan_pages: 1_024,
+            sql_exec_max_materialized_bytes: 16 * 1024 * 1024,
+            sql_exec_max_mutation_targets: 4_096,
+            sql_in_mem_max_rows: 1_024,
+            sql_in_mem_join_max_pairs: 65_536,
+            sql_spill_sort_max_row_bytes: 0,
+            sql_spill_sort_max_workspace_bytes: 0,
+            sql_spill_join_max_record_bytes: 0,
+            sql_spill_join_max_workspace_bytes: 0,
+            optimizer_max_plan_bytes: 64 * 1024,
+
+            max_index_changes_per_row: 256,
+            interactive_txn_max_packages: 128,
+            interactive_txn_max_rows: 65_536,
+            interactive_txn_max_write_bytes: 64 * 1024 * 1024,
+            max_copy_rows_bytes: crate::supervisor::MAX_COPY_ROWS_BYTES,
+            copy_chunk_max_rows: crate::commit::MAX_COPY_ROWS_PER_COMMIT as u64,
+            copy_chunk_max_write_bytes: crate::commit::MAX_COPY_BYTES_PER_COMMIT as u64,
         }
     }
 
@@ -632,6 +737,9 @@ impl WorkloadProfileLimits {
         push_u32(&mut out, self.interactive_txn_max_packages);
         push_u64(&mut out, self.interactive_txn_max_rows);
         push_u64(&mut out, self.interactive_txn_max_write_bytes);
+        push_u64(&mut out, self.max_copy_rows_bytes);
+        push_u64(&mut out, self.copy_chunk_max_rows);
+        push_u64(&mut out, self.copy_chunk_max_write_bytes);
         debug_assert_eq!(out.len(), WORKLOAD_PROFILE_PAYLOAD_BYTES);
         out
     }
@@ -717,6 +825,9 @@ impl WorkloadProfileLimits {
             interactive_txn_max_packages: read_u32(&mut offset),
             interactive_txn_max_rows: read_u64(&mut offset),
             interactive_txn_max_write_bytes: read_u64(&mut offset),
+            max_copy_rows_bytes: read_u64(&mut offset),
+            copy_chunk_max_rows: read_u64(&mut offset),
+            copy_chunk_max_write_bytes: read_u64(&mut offset),
         };
         limits.validate()?;
         Ok(limits)
@@ -799,6 +910,9 @@ impl WorkloadProfileLimits {
             "interactive_txn_max_packages" => self.interactive_txn_max_packages = as_u32(value)?,
             "interactive_txn_max_rows" => self.interactive_txn_max_rows = value,
             "interactive_txn_max_write_bytes" => self.interactive_txn_max_write_bytes = value,
+            "max_copy_rows_bytes" => self.max_copy_rows_bytes = value,
+            "copy_chunk_max_rows" => self.copy_chunk_max_rows = value,
+            "copy_chunk_max_write_bytes" => self.copy_chunk_max_write_bytes = value,
             _ => {
                 return Err(WorkloadProfileError::InvalidLimits(
                     "unknown profile parameter",
@@ -809,7 +923,7 @@ impl WorkloadProfileLimits {
     }
 }
 
-pub fn builtin_presets() -> [WorkloadProfile; 4] {
+pub fn builtin_presets() -> [WorkloadProfile; 5] {
     [
         WorkloadProfile {
             profile_id: SMALL_OPERATIONAL_PROFILE_ID,
@@ -839,6 +953,13 @@ pub fn builtin_presets() -> [WorkloadProfile; 4] {
             is_builtin: true,
             limits: WorkloadProfileLimits::large_analytical(),
         },
+        WorkloadProfile {
+            profile_id: BULK_LOAD_PROFILE_ID,
+            name: "bulk_load".to_owned(),
+            definition_epoch: 1,
+            is_builtin: true,
+            limits: WorkloadProfileLimits::bulk_load(),
+        },
     ]
 }
 
@@ -849,7 +970,7 @@ mod tests {
     #[test]
     fn builtin_presets_validate_and_roundtrip_wire_encoding() {
         let presets = builtin_presets();
-        assert_eq!(presets.len(), 4);
+        assert_eq!(presets.len(), 5);
         for preset in presets {
             preset
                 .limits

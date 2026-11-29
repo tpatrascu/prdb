@@ -249,6 +249,38 @@ impl<'db> StorageManager<'db> {
         })
     }
 
+    /// Resolve `schema_name.table_name` and eagerly run
+    /// [`Self::collect_committed_table_population`] for it, so a table just
+    /// finished loading via `COPY` doesn't sit with stale cardinality
+    /// estimates until the next background statistics-maintenance tick
+    /// (every 900s) happens to reach it.
+    pub fn refresh_table_statistics_by_name(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<
+        ([u8; 16], StatisticsCollectionOutcome),
+        crate::storage_manager::IdentityLifecycleError,
+    > {
+        use crate::storage_manager::IdentityLifecycleError;
+        let read = self
+            .database
+            .begin_read()
+            .map_err(|_| IdentityLifecycleError::Storage)?;
+        let schema_id = crate::catalog_index::lookup_schema_id_by_name(&read, schema_name)
+            .map_err(|_| IdentityLifecycleError::Storage)?
+            .ok_or(IdentityLifecycleError::InvalidRequest)?;
+        let table_id =
+            crate::catalog_index::lookup_relation_id_by_name(&read, schema_id, table_name)
+                .map_err(|_| IdentityLifecycleError::Storage)?
+                .ok_or(IdentityLifecycleError::InvalidRequest)?;
+        drop(read);
+        let outcome = self
+            .collect_committed_table_population(table_id)
+            .map_err(|_| IdentityLifecycleError::Storage)?;
+        Ok((table_id, outcome))
+    }
+
     /// Prune one bounded batch of expired durable outcomes. Storage failures
     /// quarantine this database handle; the owning service must reopen it.
     pub(crate) fn prune_expired_outcomes(

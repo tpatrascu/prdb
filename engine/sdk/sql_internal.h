@@ -1,8 +1,10 @@
 #ifndef PRDB_SDK_SQL_INTERNAL_H
 #define PRDB_SDK_SQL_INTERNAL_H
 
+#include "prdb_sdk_executor_v1.h"
 #include "prdb_sdk_sql_v1.h"
 #include "prdb_sdk_sql_dml_v1.h"
+#include "prdb_sdk_sql_copy_v1.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -351,6 +353,12 @@ PRDB_SDK_INTERNAL int prdb_sdk_internal_span_matches_name(const prdb_sdk_select_
 PRDB_SDK_INTERNAL int32_t prdb_sdk_internal_validate_column_shape_v1(const prdb_sdk_sql_column_shape_v1 *columns, uint32_t column_count);
 PRDB_SDK_INTERNAL int32_t prdb_sdk_internal_find_column_shape_v1(const prdb_sdk_select_v1 *statement, prdb_sdk_sql_span_v1 span, const prdb_sdk_sql_column_shape_v1 *columns, uint32_t column_count, uint32_t *index_out);
 PRDB_SDK_INTERNAL int32_t prdb_sdk_internal_parse_select_v15_mode(const uint8_t *sql, uint64_t sql_len, prdb_sdk_select_v1 *out, uint32_t out_capacity, uint32_t *error_offset_out, uint32_t min_group_keys);
+
+/* Shared with sql_copy_exec_v1.c: computes one decoded insert-value row's
+ * wire byte size once staged, so COPY can pack its StageInserts calls
+ * within an IPC frame's byte capacity identically to batched INSERT. */
+PRDB_SDK_INTERNAL uint64_t insert_batch_row_record_bytes(
+    const prdb_sdk_executor_insert_value_v1 *values, uint32_t value_count);
 PRDB_SDK_INTERNAL int32_t prdb_sdk_internal_bind_select_v15_mode(const prdb_sdk_select_v1 *statement, const uint8_t *relation_name, uint32_t relation_name_len, const prdb_sdk_sql_column_shape_v1 *columns, uint32_t column_count, prdb_sdk_select_binding_v1 *out, uint32_t out_capacity, uint32_t min_group_keys);
 
 PRDB_SDK_INTERNAL int32_t prdb_sdk_sql_parse_select_v2(const uint8_t *sql, uint64_t sql_len, prdb_sdk_select_v1 *out, uint32_t out_capacity, uint32_t *error_offset_out);

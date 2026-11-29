@@ -312,6 +312,8 @@ pub(super) fn sealed_start_admits_only_current_credentials_and_enforces_request_
             parameter_sha256: Sha256::digest([]).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 10_000,
             workload_profile_id: prdb_engine::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
             workload_profile:
@@ -403,6 +405,8 @@ pub(super) fn sealed_start_admits_only_current_credentials_and_enforces_request_
             parameter_sha256: Sha256::digest([]).into(),
             sql_data_bytes: 0,
             sql_data_sha256: Sha256::digest([]).into(),
+            copy_rows_bytes: 0,
+            copy_rows_sha256: Sha256::digest([]).into(),
             deadline_ms: 10_000,
             workload_profile_id: prdb_engine::workload_profile::SMALL_OPERATIONAL_PROFILE_ID,
             workload_profile:
@@ -1635,7 +1639,10 @@ pub(super) fn membership_limit_applies_to_final_graph_independent_of_write_order
     let catalog = read.open_table(prdb_engine::schema::CATALOG)?;
     assert!(catalog.get(old.key.as_slice())?.is_none());
     assert!(catalog.get(new.key.as_slice())?.is_some());
-    assert_eq!(catalog.len()?, 301 + 8192);
+    // 303 (not 301): the `bulk_load` builtin workload profile adds 2 catalog
+    // rows (profile record + object/ownership entry) to every freshly
+    // bootstrapped instance, alongside the 4 pre-existing builtin profiles.
+    assert_eq!(catalog.len()?, 303 + 8192);
     drop(catalog);
     drop(read);
     let mut advance = principal_write_with_epoch(member, 2, 3);

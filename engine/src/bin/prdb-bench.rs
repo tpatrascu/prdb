@@ -60,9 +60,8 @@ struct RunTestConfig {
     run_dir: PathBuf,
     /// Test-thread concurrency. If omitted, defaults to the `--oltp-threads`
     /// value `provision` used to size the dataset (read from
-    /// `run-dir/provision.meta`); if given explicitly, it must match that
-    /// value exactly, since the OLTP threads' warehouse targeting depends on
-    /// the warehouse count `provision` actually loaded.
+    /// `run-dir/provision.meta`). An explicit value may differ as long as it
+    /// does not exceed the number of warehouses actually provisioned.
     oltp_threads: Option<usize>,
     olap_threads: usize,
     duration_secs: u64,
@@ -107,7 +106,7 @@ fn print_provision_help() {
          --run-dir PATH                Persistent run directory (required)\n\
          --size-gb N                   Target database size in GB (default 5.0)\n\
          --oltp-threads N              Warehouse-count sizing input (default 4)\n\
-         --insert-batch-size N         Number of rows per insert batch (default 1000)\n\
+         --insert-batch-size N         Target rows per COPY chunk for item/h_orders/lineitem (default 1000)\n\
          --load-threads N              Concurrent connections for initial data load (default 8)"
     );
 }
@@ -514,8 +513,12 @@ fn provision_profiles_and_schema(
     // load with ScanBudgetExceeded. Reuse olap_scan_work's sizing (already
     // generous and scaled with --size-gb) for the load profile too.
     let load_concurrency = (cfg.load_threads.max(1) as u64 * 2).clamp(64, 256);
+    // Based on bulk_load (not large_operational) so item/h_orders/lineitem's
+    // COPY invocations aren't rejected at PREPARE time: only bulk_load sets
+    // max_copy_rows_bytes/copy_chunk_max_rows/copy_chunk_max_write_bytes to
+    // anything nonzero (see WorkloadProfileLimits::bulk_load()).
     let load_profile_sql = format!(
-        "CREATE WORKLOAD PROFILE IF NOT EXISTS bench_load FROM large_operational WITH (max_active_per_principal = {load_concurrency}, max_active_for_profile = {load_concurrency}, max_pending_per_principal = {load_concurrency}, max_live_reservations_per_principal = {load_concurrency}, max_invocation_scan_work = {olap_scan_work});"
+        "CREATE WORKLOAD PROFILE IF NOT EXISTS bench_load FROM bulk_load WITH (max_active_per_principal = {load_concurrency}, max_active_for_profile = {load_concurrency}, max_pending_per_principal = {load_concurrency}, max_live_reservations_per_principal = {load_concurrency}, max_invocation_scan_work = {olap_scan_work});"
     );
     let pre_stmts = [
         "CREATE SCHEMA IF NOT EXISTS bench;",
@@ -721,6 +724,18 @@ fn generate_scope(
     Ok(())
 }
 
+/// One unit of work handed to a load worker thread: either literal SQL text
+/// (region/nation/warehouse/district, item's seed rows) or a pre-built
+/// `COPY` chunk (item/h_orders/lineitem; see `copy_client.rs`).
+enum LoadWorkItem {
+    Sql(String),
+    Copy {
+        sql_data: Vec<u8>,
+        copy_rows: Vec<u8>,
+        row_count: usize,
+    },
+}
+
 fn generate_and_load_data(
     cfg: &ProvisionConfig,
     logger: &QueryLogger,
@@ -728,7 +743,7 @@ fn generate_and_load_data(
     query_dir: &Path,
 ) -> Result<(), String> {
     let load_threads = cfg.load_threads.max(1);
-    let (sender, receiver) = mpsc::sync_channel::<String>(load_threads * 4);
+    let (sender, receiver) = mpsc::sync_channel::<LoadWorkItem>(load_threads * 4);
     let receiver = Arc::new(Mutex::new(receiver));
     let failed = Arc::new(AtomicBool::new(false));
     let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -774,12 +789,12 @@ fn generate_and_load_data(
             };
             let mut persistent = None;
             loop {
-                let sql = {
+                let item = {
                     let rx = receiver.lock().unwrap();
                     rx.recv()
                 };
-                let sql = match sql {
-                    Ok(sql) => sql,
+                let item = match item {
+                    Ok(item) => item,
                     Err(_) => break,
                 };
                 let call_credentials = prdb_engine::client_protocol::ClientCredentials {
@@ -787,19 +802,43 @@ fn generate_and_load_data(
                     token_secret: *token_secret,
                 };
                 let t0 = Instant::now();
-                let outcome = prdb_engine::client_sql_runner::run_autocommit_sql(
-                    address,
-                    call_credentials,
-                    "bench",
-                    sql.as_bytes(),
-                    &scope_bytes,
-                    &receipt_path,
-                    &mut [],
-                    60_000,
-                    &mut persistent,
-                );
+                let (res, log_label) = match &item {
+                    LoadWorkItem::Sql(sql) => {
+                        let outcome = prdb_engine::client_sql_runner::run_autocommit_sql(
+                            address,
+                            call_credentials,
+                            "bench",
+                            sql.as_bytes(),
+                            &scope_bytes,
+                            &receipt_path,
+                            &mut [],
+                            60_000,
+                            &mut persistent,
+                        );
+                        (autocommit_result(outcome), sql.trim_end().to_owned())
+                    }
+                    LoadWorkItem::Copy {
+                        sql_data,
+                        copy_rows,
+                        row_count,
+                    } => {
+                        let outcome = prdb_engine::copy_client::run_copy_chunk(
+                            address,
+                            call_credentials,
+                            sql_data,
+                            copy_rows,
+                            &scope_bytes,
+                            &receipt_path,
+                            60_000,
+                            &mut persistent,
+                        );
+                        (
+                            autocommit_result(outcome),
+                            format!("<COPY chunk, {row_count} rows>"),
+                        )
+                    }
+                };
                 let elapsed_us = t0.elapsed().as_micros() as u64;
-                let res = autocommit_result(outcome);
                 log_query(
                     &logger,
                     "data_load",
@@ -807,7 +846,7 @@ fn generate_and_load_data(
                     "operational",
                     elapsed_us,
                     res.is_ok(),
-                    sql.trim_end(),
+                    &log_label,
                 );
                 if let Err(e) = res {
                     let mut slot = first_error.lock().unwrap();
@@ -824,7 +863,29 @@ fn generate_and_load_data(
             return Err("data load aborted after a worker failure".to_owned());
         }
         sender
-            .send(sql.to_owned())
+            .send(LoadWorkItem::Sql(sql.to_owned()))
+            .map_err(|_| "load worker pool closed unexpectedly".to_owned())
+    };
+    let load_copy_chunk = |schema: &str,
+                           table: &str,
+                           columns: &[&str],
+                           copy_rows: Vec<u8>,
+                           row_count: usize|
+     -> Result<(), String> {
+        if failed.load(Ordering::Relaxed) {
+            return Err("data load aborted after a worker failure".to_owned());
+        }
+        let sql_data = prdb_engine::client_sql::encode_sql_batch_data(
+            schema,
+            &prdb_engine::copy_client::build_copy_sql(table, columns),
+        )
+        .map_err(|e| e.to_string())?;
+        sender
+            .send(LoadWorkItem::Copy {
+                sql_data,
+                copy_rows,
+                row_count,
+            })
             .map_err(|_| "load worker pool closed unexpectedly".to_owned())
     };
     let result: Result<(), String> = (|| {
@@ -899,145 +960,220 @@ fn generate_and_load_data(
             sql.clear();
         }
 
-        // Load items and h_orders/lineitem in multi-row INSERTs respecting --insert-batch-size
-        // (clamped to MAX_EXECUTOR_ROW_HANDLES = 4096 per transaction and <= 60 statements per batch).
-        let effective_batch_rows = cfg.insert_batch_size.min(4096);
-        if cfg.insert_batch_size > 4096 {
+        // Load item/h_orders/lineitem via COPY instead of literal INSERT
+        // text: one chunk of up to `effective_batch_rows` rows is encoded as
+        // a CPY1 payload (see copy_rows.rs) and submitted as a single
+        // autocommit COPY invocation, with no per-row SQL parsing and no
+        // 60-statement/60KB SQL-text batch cap to respect.
+        use prdb_engine::transaction::InsertInput;
+        use prdb_engine::tuple::{ColumnSchema, ScalarType, ScalarValue};
+        let bulk_load_limits = prdb_engine::workload_profile::WorkloadProfileLimits::bulk_load();
+        let effective_batch_rows = cfg
+            .insert_batch_size
+            .min(bulk_load_limits.copy_chunk_max_rows as usize)
+            .max(1);
+        if cfg.insert_batch_size as u64 > bulk_load_limits.copy_chunk_max_rows {
             println!(
-                "prdb-bench: clamping --insert-batch-size {} to 4096 rows per transaction (MAX_EXECUTOR_ROW_HANDLES)",
-                cfg.insert_batch_size
+                "prdb-bench: clamping --insert-batch-size {} to {} rows per COPY chunk",
+                cfg.insert_batch_size, bulk_load_limits.copy_chunk_max_rows
             );
         }
-        let rows_per_stmt = effective_batch_rows.div_ceil(60).clamp(1, 1024);
 
-        let mut pending_rows = 0usize;
-        let mut stmt_count = 0usize;
-        let mut i = 1usize;
-        while i <= items {
-            let max_this_stmt = rows_per_stmt
-                .min(effective_batch_rows - pending_rows)
-                .max(1);
-            let end = (i + max_this_stmt - 1).min(items);
-            let mut stmt = String::from("INSERT INTO item VALUES ");
-            for k in i..=end {
-                if k > i {
-                    stmt.push_str(", ");
-                }
-                stmt.push_str(&format!(
-                    "({k}, 'ITEM_{k}', {:.2})",
-                    10.0 + (k % 100) as f64
-                ));
-            }
-            stmt.push_str(";\n");
-            if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
-                load_batch(&sql)?;
-                sql.clear();
-                pending_rows = 0;
-                stmt_count = 0;
-            }
-            sql.push_str(&stmt);
-            pending_rows += end - i + 1;
-            stmt_count += 1;
-            i = end + 1;
-            if pending_rows >= effective_batch_rows || stmt_count >= 60 {
-                load_batch(&sql)?;
-                sql.clear();
-                pending_rows = 0;
-                stmt_count = 0;
-            }
-        }
-        if !sql.is_empty() {
-            load_batch(&sql)?;
-            sql.clear();
-        }
+        let decimal = |coefficient: i128| InsertInput::Value(Some(ScalarValue::Decimal(coefficient)));
+        let text = |value: String| InsertInput::Value(Some(ScalarValue::Text(value)));
+        let big_int = |value: i64| InsertInput::Value(Some(ScalarValue::BigInt(value)));
 
-        pending_rows = 0;
-        stmt_count = 0;
-        let mut o = 1usize;
-        while o <= h_orders {
-            let max_this_stmt = rows_per_stmt
-                .min(effective_batch_rows - pending_rows)
-                .max(1);
-            let end = (o + max_this_stmt - 1).min(h_orders);
-            let mut stmt = String::from("INSERT INTO h_orders VALUES ");
-            for k in o..=end {
-                if k > o {
-                    stmt.push_str(", ");
-                }
-                stmt.push_str(&format!(
-                    "({k}, {}, 'O', {:.2}, {})",
-                    (k % 1000) + 1,
-                    100.0 + (k % 500) as f64,
-                    19950101 + (k % 1000)
-                ));
+        let item_columns = [
+            ColumnSchema {
+                scalar_type: ScalarType::BigInt,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Text,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                nullable: false,
+            },
+        ];
+        let mut chunk: Vec<Vec<InsertInput>> = Vec::with_capacity(effective_batch_rows);
+        for k in 1..=items {
+            chunk.push(vec![
+                big_int(k as i64),
+                text(format!("ITEM_{k}")),
+                decimal((1000 + (k % 100) * 100) as i128),
+            ]);
+            if chunk.len() >= effective_batch_rows || k == items {
+                let copy_rows = prdb_engine::copy_client::encode_copy_chunk(&item_columns, &chunk)
+                    .map_err(|e| e.to_string())?;
+                load_copy_chunk(
+                    "bench",
+                    "item",
+                    &["i_id", "i_name", "i_price"],
+                    copy_rows,
+                    chunk.len(),
+                )?;
+                chunk.clear();
             }
-            stmt.push_str(";\n");
-            if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
-                load_batch(&sql)?;
-                sql.clear();
-                pending_rows = 0;
-                stmt_count = 0;
-            }
-            sql.push_str(&stmt);
-            pending_rows += end - o + 1;
-            stmt_count += 1;
-            o = end + 1;
-            if pending_rows >= effective_batch_rows || stmt_count >= 60 {
-                load_batch(&sql)?;
-                sql.clear();
-                pending_rows = 0;
-                stmt_count = 0;
-            }
-        }
-        if !sql.is_empty() {
-            load_batch(&sql)?;
-            sql.clear();
         }
 
-        pending_rows = 0;
-        stmt_count = 0;
-        let mut li_idx = 0usize;
-        while li_idx < total_lineitems {
-            let max_this_stmt = rows_per_stmt
-                .min(effective_batch_rows - pending_rows)
-                .max(1);
-            let end_idx = (li_idx + max_this_stmt).min(total_lineitems);
-            let mut stmt = String::from("INSERT INTO lineitem VALUES ");
-            for idx in li_idx..end_idx {
-                if idx > li_idx {
-                    stmt.push_str(", ");
-                }
-                let k = (idx / lineitems_per_order) + 1;
-                let l = (idx % lineitems_per_order) + 1;
-                stmt.push_str(&format!(
-                    "({k}, {}, {}, {l}, {:.2}, {:.2}, 0.05, 0.08, 'N', 'O', {})",
-                    ((k + l) % items) + 1,
-                    ((k + l) % 100) + 1,
-                    (l * 5) as f64,
-                    (l * 100) as f64,
-                    19950201 + (k % 1000)
-                ));
-            }
-            stmt.push_str(";\n");
-            if !sql.is_empty() && sql.len() + stmt.len() > 60_000 {
-                load_batch(&sql)?;
-                sql.clear();
-                pending_rows = 0;
-                stmt_count = 0;
-            }
-            sql.push_str(&stmt);
-            pending_rows += end_idx - li_idx;
-            stmt_count += 1;
-            li_idx = end_idx;
-            if pending_rows >= effective_batch_rows || stmt_count >= 60 {
-                load_batch(&sql)?;
-                sql.clear();
-                pending_rows = 0;
-                stmt_count = 0;
+        let h_orders_columns = [
+            ColumnSchema {
+                scalar_type: ScalarType::BigInt,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::BigInt,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Text,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Decimal {
+                    precision: 12,
+                    scale: 2,
+                },
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::BigInt,
+                nullable: false,
+            },
+        ];
+        for k in 1..=h_orders {
+            chunk.push(vec![
+                big_int(k as i64),
+                big_int(((k % 1000) + 1) as i64),
+                text("O".to_owned()),
+                decimal((10000 + (k % 500) * 100) as i128),
+                big_int((19950101 + (k % 1000)) as i64),
+            ]);
+            if chunk.len() >= effective_batch_rows || k == h_orders {
+                let copy_rows =
+                    prdb_engine::copy_client::encode_copy_chunk(&h_orders_columns, &chunk)
+                        .map_err(|e| e.to_string())?;
+                load_copy_chunk(
+                    "bench",
+                    "h_orders",
+                    &[
+                        "o_orderkey",
+                        "o_custkey",
+                        "o_orderstatus",
+                        "o_totalprice",
+                        "o_orderdate",
+                    ],
+                    copy_rows,
+                    chunk.len(),
+                )?;
+                chunk.clear();
             }
         }
-        if !sql.is_empty() {
-            load_batch(&sql)?;
+
+        let lineitem_columns = [
+            ColumnSchema {
+                scalar_type: ScalarType::BigInt,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::BigInt,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::BigInt,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::BigInt,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Decimal {
+                    precision: 12,
+                    scale: 2,
+                },
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Decimal {
+                    precision: 12,
+                    scale: 2,
+                },
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Decimal {
+                    precision: 4,
+                    scale: 2,
+                },
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Decimal {
+                    precision: 4,
+                    scale: 2,
+                },
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Text,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::Text,
+                nullable: false,
+            },
+            ColumnSchema {
+                scalar_type: ScalarType::BigInt,
+                nullable: false,
+            },
+        ];
+        for idx in 0..total_lineitems {
+            let k = (idx / lineitems_per_order) + 1;
+            let l = (idx % lineitems_per_order) + 1;
+            chunk.push(vec![
+                big_int(k as i64),
+                big_int((((k + l) % items) + 1) as i64),
+                big_int((((k + l) % 100) + 1) as i64),
+                big_int(l as i64),
+                decimal((l * 500) as i128),
+                decimal((l * 10000) as i128),
+                decimal(5),
+                decimal(8),
+                text("N".to_owned()),
+                text("O".to_owned()),
+                big_int((19950201 + (k % 1000)) as i64),
+            ]);
+            if chunk.len() >= effective_batch_rows || idx + 1 == total_lineitems {
+                let copy_rows =
+                    prdb_engine::copy_client::encode_copy_chunk(&lineitem_columns, &chunk)
+                        .map_err(|e| e.to_string())?;
+                load_copy_chunk(
+                    "bench",
+                    "lineitem",
+                    &[
+                        "l_orderkey",
+                        "l_partkey",
+                        "l_suppkey",
+                        "l_linenumber",
+                        "l_quantity",
+                        "l_extendedprice",
+                        "l_discount",
+                        "l_tax",
+                        "l_returnflag",
+                        "l_linestatus",
+                        "l_shipdate",
+                    ],
+                    copy_rows,
+                    chunk.len(),
+                )?;
+                chunk.clear();
+            }
         }
         Ok(())
     })();
@@ -1048,7 +1184,46 @@ fn generate_and_load_data(
     if let Some(message) = first_error.lock().unwrap().clone() {
         return Err(message);
     }
+    if result.is_ok() {
+        refresh_copy_loaded_table_statistics(cfg, &address, &["item", "h_orders", "lineitem"]);
+    }
     result
+}
+
+/// Eagerly collect committed-row-population statistics for tables just
+/// loaded via COPY, instead of waiting for the background
+/// statistics-maintenance tick (every 900s) to reach them in its
+/// round-robin cursor. Best-effort: a failure here is logged but does not
+/// fail the load, since item/h_orders/lineitem are already durably
+/// committed regardless.
+fn refresh_copy_loaded_table_statistics(
+    cfg: &ProvisionConfig,
+    address: &std::net::SocketAddr,
+    tables: &[&str],
+) {
+    use prdb_engine::client_credentials::read_client_credentials;
+    use prdb_engine::client_submit::AdminClient;
+
+    let mut admin_creds = match read_client_credentials(&cfg.admin_credentials) {
+        Ok(creds) => creds,
+        Err(e) => {
+            eprintln!("prdb-bench: failed to read admin credentials for statistics refresh: {e}");
+            return;
+        }
+    };
+    let mut admin =
+        match AdminClient::connect_authenticated(*address, admin_creds.token_id, &mut admin_creds.token_secret) {
+            Ok(admin) => admin,
+            Err(e) => {
+                eprintln!("prdb-bench: failed to connect for statistics refresh: {e}");
+                return;
+            }
+        };
+    for table in tables {
+        if let Err(e) = admin.refresh_table_statistics("bench", table) {
+            eprintln!("prdb-bench: failed to refresh statistics for bench.{table}: {e}");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1386,12 +1561,14 @@ fn run_test() -> Result<(), String> {
     let load_scope = run_dir.join("load.scope");
 
     let (provisioned_size_gb, provisioned_oltp_threads) = read_provision_meta(&run_dir)?;
+    let (provisioned_warehouses, _, _) =
+        dataset_sizes(provisioned_size_gb, provisioned_oltp_threads);
     let oltp_threads = match cfg.oltp_threads {
-        Some(v) if v != provisioned_oltp_threads => {
+        Some(v) if v > provisioned_warehouses => {
             return Err(format!(
-                "--oltp-threads {v} does not match the {provisioned_oltp_threads} this \
-                 --run-dir was provisioned with ({}); omit --oltp-threads to use the \
-                 provisioned value, or re-provision with --oltp-threads {v}",
+                "--oltp-threads {v} exceeds the {provisioned_warehouses} warehouses this \
+                 --run-dir contains ({}); use at most {provisioned_warehouses} OLTP threads, \
+                 or provision a dataset with more warehouses",
                 run_dir.join("provision.meta").display()
             ));
         }

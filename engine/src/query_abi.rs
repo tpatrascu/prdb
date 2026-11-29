@@ -67,6 +67,11 @@ pub struct SqlBatchStatementV1 {
     pub sql_len: u64,
     pub parameters: *const u8,
     pub parameters_len: u64,
+    /// The invocation's bound `CPY1` payload (see `copy_rows.rs`), carried
+    /// alongside every statement in the batch — a COPY invocation carries
+    /// exactly one statement, so there's no per-statement selection to make.
+    pub copy_rows_data: *const u8,
+    pub copy_rows_data_len: u64,
 }
 
 /// Callback shape required by `prdb_sdk_sql_run_batch_v1` to run one PSQ1
@@ -97,6 +102,8 @@ pub type QuerySqlRunStatementV1 = unsafe extern "C" fn(
     sql_len: u64,
     parameters: *const u8,
     parameters_len: u64,
+    copy_rows_data: *const u8,
+    copy_rows_data_len: u64,
 ) -> c_int;
 
 pub const QUERY_SQL_RUN_BATCH_SYMBOL: &str = "prdb_sdk_sql_run_batch_v1";
@@ -112,10 +119,22 @@ pub struct BorrowedInvocationV1<'a> {
     record: InvocationV1,
     _parameters: std::marker::PhantomData<&'a [u8]>,
     _sql_data: std::marker::PhantomData<&'a [u8]>,
+    _copy_rows_data: std::marker::PhantomData<&'a [u8]>,
 }
 
 impl<'a> BorrowedInvocationV1<'a> {
     pub fn new(parameters: &'a [u8], sql_data: &'a [u8]) -> Result<Self, ParameterError> {
+        Self::with_copy_rows(parameters, sql_data, &[])
+    }
+
+    /// Like [`Self::new`], but also binds the invocation's `copy_rows` data
+    /// channel (empty when the invocation carries no `COPY ... FROM BINARY`
+    /// statement).
+    pub fn with_copy_rows(
+        parameters: &'a [u8],
+        sql_data: &'a [u8],
+        copy_rows_data: &'a [u8],
+    ) -> Result<Self, ParameterError> {
         let parameters_len =
             u64::try_from(parameters.len()).map_err(|_| ParameterError::TooLarge)?;
         if parameters_len > MAX_PARAMETER_BYTES {
@@ -123,6 +142,11 @@ impl<'a> BorrowedInvocationV1<'a> {
         }
         let sql_data_len = u64::try_from(sql_data.len()).map_err(|_| ParameterError::TooLarge)?;
         if sql_data_len > MAX_SQL_DATA_BYTES {
+            return Err(ParameterError::TooLarge);
+        }
+        let copy_rows_data_len =
+            u64::try_from(copy_rows_data.len()).map_err(|_| ParameterError::TooLarge)?;
+        if copy_rows_data_len > crate::copy_rows::COPY_ROWS_MAX_PAYLOAD_BYTES as u64 {
             return Err(ParameterError::TooLarge);
         }
         let parameters_pointer = if parameters.is_empty() {
@@ -135,6 +159,11 @@ impl<'a> BorrowedInvocationV1<'a> {
         } else {
             sql_data.as_ptr()
         };
+        let copy_rows_data_pointer = if copy_rows_data.is_empty() {
+            std::ptr::null()
+        } else {
+            copy_rows_data.as_ptr()
+        };
         Ok(Self {
             record: InvocationV1 {
                 struct_size: std::mem::size_of::<InvocationV1>() as u32,
@@ -143,9 +172,12 @@ impl<'a> BorrowedInvocationV1<'a> {
                 parameters_len,
                 sql_data: sql_data_pointer,
                 sql_data_len,
+                copy_rows_data: copy_rows_data_pointer,
+                copy_rows_data_len,
             },
             _parameters: std::marker::PhantomData,
             _sql_data: std::marker::PhantomData,
+            _copy_rows_data: std::marker::PhantomData,
         })
     }
 

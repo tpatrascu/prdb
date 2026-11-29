@@ -95,6 +95,11 @@ pub fn decode_client_prepare_for_protocol(
     if !matches!(protocol_major, 1 | 2) {
         return Err(ClientControlError::InvalidPrepare);
     }
+    const EMPTY_SHA256: [u8; 32] = [
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9,
+        0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52,
+        0xb8, 0x55,
+    ];
     let mut fields = parse_scalar_object(payload)?;
     let submission_kind = match fields.remove("submission_kind") {
         None => crate::supervisor::SubmissionKind::NativeArtifact,
@@ -123,6 +128,18 @@ pub fn decode_client_prepare_for_protocol(
     let parameter_sha256 = decode_lower_hex_hash(&take_string(&mut fields, "parameter_sha256")?)?;
     let sql_data_bytes = take_decimal_string(&mut fields, "sql_data_bytes")?;
     let sql_data_sha256 = decode_lower_hex_hash(&take_string(&mut fields, "sql_data_sha256")?)?;
+    let has_copy_rows =
+        fields.contains_key("copy_rows_bytes") || fields.contains_key("copy_rows_sha256");
+    let copy_rows_bytes = if has_copy_rows {
+        take_decimal_string(&mut fields, "copy_rows_bytes")?
+    } else {
+        0
+    };
+    let copy_rows_sha256 = if has_copy_rows {
+        decode_lower_hex_hash(&take_string(&mut fields, "copy_rows_sha256")?)?
+    } else {
+        EMPTY_SHA256
+    };
     let scope_version = take_number(&mut fields, "scope_version")?
         .try_into()
         .map_err(|_| ClientControlError::InvalidPrepare)?;
@@ -179,11 +196,6 @@ pub fn decode_client_prepare_for_protocol(
         return Err(ClientControlError::InvalidPrepare);
     }
     reject_unknown_scalars(fields)?;
-    const EMPTY_SHA256: [u8; 32] = [
-        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9,
-        0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52,
-        0xb8, 0x55,
-    ];
     if is_sql_text {
         if artifact_bytes != 0
             || artifact_sha256 != EMPTY_SHA256
@@ -191,6 +203,7 @@ pub fn decode_client_prepare_for_protocol(
             || manifest_version != 0
             || parameter_bytes > crate::supervisor::MAX_PARAMETER_BYTES
             || sql_data_bytes > crate::supervisor::MAX_SQL_DATA_BYTES
+            || copy_rows_bytes > crate::supervisor::MAX_COPY_ROWS_BYTES
             || deadline_ms == 0
             || scope_text.len() > crate::supervisor::MAX_SCOPE_BYTES.div_ceil(3) * 4
         {
@@ -200,6 +213,7 @@ pub fn decode_client_prepare_for_protocol(
         || artifact_bytes > crate::supervisor::MAX_ARTIFACT_BYTES
         || parameter_bytes > crate::supervisor::MAX_PARAMETER_BYTES
         || sql_data_bytes > crate::supervisor::MAX_SQL_DATA_BYTES
+        || copy_rows_bytes != 0
         || deadline_ms == 0
         || manifest_text.len() > crate::supervisor::MAX_MANIFEST_BYTES.div_ceil(3) * 4
         || scope_text.len() > crate::supervisor::MAX_SCOPE_BYTES.div_ceil(3) * 4
@@ -237,6 +251,8 @@ pub fn decode_client_prepare_for_protocol(
         parameter_sha256,
         sql_data_bytes,
         sql_data_sha256,
+        copy_rows_bytes,
+        copy_rows_sha256,
         scope_version,
         requested_scope,
         deadline_ms,

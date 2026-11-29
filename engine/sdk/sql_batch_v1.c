@@ -241,6 +241,8 @@ int32_t prdb_sdk_sql_run_batch_v1(
         statement.parameters = has_parameters ? invocation->parameters : NULL;
         statement.parameters_len =
             has_parameters ? invocation->parameters_len : 0;
+        statement.copy_rows_data = invocation->copy_rows_data;
+        statement.copy_rows_data_len = invocation->copy_rows_data_len;
         offset += sql_len;
 
         context.statement_ordinal = (uint16_t)index;

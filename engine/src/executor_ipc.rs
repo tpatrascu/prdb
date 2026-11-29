@@ -1655,7 +1655,7 @@ fn decode_mutation_value(
     }
 }
 
-fn decode_mutation_cell_tag(
+pub(crate) fn decode_mutation_cell_tag(
     payload: &[u8],
     offset: &mut usize,
 ) -> Result<u8, ExecutorRequestError> {
@@ -1863,7 +1863,9 @@ fn encode_sanitized_cell(
     ensure_batch_size(payload, max_bytes)
 }
 
-fn encode_scalar_value(value: &ScalarValue) -> Result<(u8, Vec<u8>), ExecutorRequestError> {
+pub(crate) fn encode_scalar_value(
+    value: &ScalarValue,
+) -> Result<(u8, Vec<u8>), ExecutorRequestError> {
     let encoded = match value {
         ScalarValue::Boolean(value) => (1, vec![u8::from(*value)]),
         ScalarValue::SmallInt(value) => (2, value.to_be_bytes().to_vec()),
@@ -1880,7 +1882,7 @@ fn encode_scalar_value(value: &ScalarValue) -> Result<(u8, Vec<u8>), ExecutorReq
     Ok(encoded)
 }
 
-fn append_scalar_value_record(
+pub(crate) fn append_scalar_value_record(
     payload: &mut Vec<u8>,
     type_code: u8,
     bytes: &[u8],
@@ -1897,7 +1899,7 @@ fn append_scalar_value_record(
     Ok(())
 }
 
-fn decode_scalar_value_record(
+pub(crate) fn decode_scalar_value_record(
     payload: &[u8],
     offset: &mut usize,
 ) -> Result<ScalarValue, ExecutorRequestError> {

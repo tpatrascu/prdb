@@ -794,7 +794,7 @@ mod tests {
 
         // Builtin profiles are seeded
         let profiles = storage.list_workload_profiles().unwrap();
-        assert_eq!(profiles.len(), 4);
+        assert_eq!(profiles.len(), 5);
         let small_op = storage
             .resolve_workload_profile_by_name("small_operational")
             .unwrap();

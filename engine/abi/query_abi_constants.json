@@ -89,7 +89,7 @@
     {
       "c_type": "prdb_invocation_v1",
       "rust_type": "InvocationV1",
-      "size": 40,
+      "size": 56,
       "alignment": 8,
       "fields": [
         {
@@ -139,6 +139,22 @@
           "rust_type": "u64",
           "c_name": "sql_data_len",
           "rust_name": "sql_data_len"
+        },
+        {
+          "name": "copy_rows_data",
+          "offset": 40,
+          "c_type": "const uint8_t *",
+          "rust_type": "*const u8",
+          "c_name": "copy_rows_data",
+          "rust_name": "copy_rows_data"
+        },
+        {
+          "name": "copy_rows_data_len",
+          "offset": 48,
+          "c_type": "uint64_t",
+          "rust_type": "u64",
+          "c_name": "copy_rows_data_len",
+          "rust_name": "copy_rows_data_len"
         }
       ],
       "version": "1",
