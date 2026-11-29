@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import time
 
@@ -124,6 +125,15 @@ def digests(paths):
     return hashes
 
 
+def remove_trial_state(state):
+    # The SDK repository seals installed release directories with mode 0500.
+    # The service is stopped and this tree belongs only to the current trial.
+    for directory, _, _ in os.walk(state, followlinks=False):
+        path = Path(directory)
+        path.chmod(stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR)
+    shutil.rmtree(state)
+
+
 def trial(root, output, size, batch, loaders, runtime, artifacts, hashes):
     label = f"{size:g}g-{batch}x{loaders}"
     evidence = output / label
@@ -208,7 +218,10 @@ def trial(root, output, size, batch, loaders, runtime, artifacts, hashes):
             if (state / "bench-run/logs/queries.log").is_file():
                 shutil.copyfile(state / "bench-run/logs/queries.log", evidence / "queries.log")
             if state.exists() and not cleanup.returncode:
-                shutil.rmtree(state)
+                try:
+                    remove_trial_state(state)
+                except OSError as exc:
+                    result["cleanup_failed"] = str(exc)
     result.update(summarize(client_log, server_log))
     result["wall_seconds"] = time.monotonic() - started
     result["eligible"] = (
