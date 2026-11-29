@@ -2411,6 +2411,7 @@ pub fn serve_executor_shared<S: Read + Write>(
 ) -> Result<(), ExecutorConnectionError> {
     let mut state = crate::transaction::ExecutorMetadataSessionState::default();
     let mut request_ids = std::collections::HashSet::new();
+    let mut stage_timing = StageInsertsTiming::default();
     loop {
         let request = match crate::ipc::read_frame(stream) {
             Ok(Some(request)) => request,
@@ -2445,11 +2446,22 @@ pub fn serve_executor_shared<S: Read + Write>(
             let transaction = invocation
                 .as_mut()
                 .ok_or(ExecutorConnectionError::SharedInvocationUnavailable)?;
+            let stage_started = (request.operation == Operation::StageInserts as u16
+                && crate::copy_timing::enabled())
+            .then(|| {
+                stage_timing.invocation_id = transaction.invocation_id();
+                std::time::Instant::now()
+            });
             let mut connection = transaction
                 .open_executor_metadata_connection_with_state(std::mem::take(&mut state));
             let result =
                 dispatch_executor_request(ServiceRole::Executor, &mut connection, &request);
             state = connection.detach();
+            if let Some(started) = stage_started {
+                stage_timing.requests += 1;
+                stage_timing.failures += usize::from(result.is_err());
+                stage_timing.elapsed += started.elapsed();
+            }
             result
         };
         let response = match response {
@@ -2462,6 +2474,28 @@ pub fn serve_executor_shared<S: Read + Write>(
         if let Err(error) = crate::ipc::write_frame(stream, &response) {
             finish_shared_executor_session(invocation, &mut state, true)?;
             return Err(ExecutorConnectionError::Frame(error));
+        }
+    }
+}
+
+#[derive(Default)]
+struct StageInsertsTiming {
+    invocation_id: [u8; 16],
+    requests: usize,
+    failures: usize,
+    elapsed: std::time::Duration,
+}
+
+impl Drop for StageInsertsTiming {
+    fn drop(&mut self) {
+        if self.requests != 0 {
+            eprintln!(
+                "copy_stage id={:032x} requests={} failures={} stage_us={}",
+                u128::from_be_bytes(self.invocation_id),
+                self.requests,
+                self.failures,
+                self.elapsed.as_micros()
+            );
         }
     }
 }

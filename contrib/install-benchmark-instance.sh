@@ -16,6 +16,8 @@ Usage:
 
 Options:
   --control-port PORT             Control listener port (default: PORT + 1)
+  --state-dir PATH                Absolute path to a new instance directory
+  --copy-timings                  Record phase timings in PATH/supervisor.log
   --size-gb N                     Target database size in GB, for resource
                                    sizing only (default 5.0)
   --oltp-threads N                Expected concurrent OLTP threads, for
@@ -55,6 +57,8 @@ normalize_port() {
 }
 
 name=
+state_dir=
+copy_timings=0
 port=
 control_port=
 administrator=
@@ -68,11 +72,12 @@ declare -a runtime_files=()
 declare -a dependencies=()
 while (($#)); do
     case "$1" in
-        --name|--port|--control-port|--administrator|--runtime-profile|--cpu-baseline|--expires-in-seconds|--runtime-read-execute|--allowed-dependency|--size-gb|--oltp-threads|--olap-threads)
+        --name|--state-dir|--port|--control-port|--administrator|--runtime-profile|--cpu-baseline|--expires-in-seconds|--runtime-read-execute|--allowed-dependency|--size-gb|--oltp-threads|--olap-threads)
             (($# >= 2)) || die "missing value for $1"
             flag=$1 value=$2; shift 2
             case "$flag" in
                 --name) name=$value;;
+                --state-dir) state_dir=$value;;
                 --port) port=$value;;
                 --control-port) control_port=$value;;
                 --administrator) administrator=$value;;
@@ -86,6 +91,7 @@ while (($#)); do
                 --olap-threads) olap_threads=$value;;
             esac
             ;;
+        --copy-timings) copy_timings=1; shift;;
         --help|-h) usage; exit 0;;
         *) die "unknown option: $1";;
     esac
@@ -123,6 +129,11 @@ uid=$(id -u)
 home=$(getent passwd "$USER" | cut -d: -f6)
 [[ -n "$home" && "$home" == /* && "$home" != *[[:space:]]* ]] || die 'could not resolve an absolute, whitespace-free home directory'
 state_root="$home/.local/state/prdb/instances/$name"
+if [[ -n "$state_dir" ]]; then
+    [[ "$state_dir" =~ ^/[A-Za-z0-9_./-]+$ ]] || die '--state-dir must be a simple absolute path'
+    [[ "$state_dir" == "$(realpath -m -- "$state_dir")" ]] || die '--state-dir must be canonical'
+    state_root=$state_dir
+fi
 config_root="$home/.config/prdb/instances"
 exec_root="$state_root/bin"
 unit_root="$home/.config/systemd/user"
@@ -140,7 +151,7 @@ gateway_env="$config_root/$name-gateway.env"
 meta_file="$state_root/bench-meta.env"
 
 for path in "$state_root" "$supervisor_env" "$gateway_env" "$unit_root/$supervisor_unit" "$unit_root/$gateway_unit"; do
-    [[ ! -e "$path" ]] || die "instance already exists or has conflicting files: $path"
+    [[ ! -e "$path" && ! -L "$path" ]] || die "instance already exists or has conflicting files: $path"
 done
 
 # NOTE: $instance_dir is deliberately not created here -- prdb-init creates
@@ -213,6 +224,7 @@ env_escape_words() { local out= item; for item in "$@"; do [[ -z "$out" ]] || ou
 {
     printf 'PRDB_SUPERVISOR_ARGS=%s\n' "$(env_escape_words "${supervisor_args[@]}")"
     printf 'PRDB_AUDIT_JSONL_PATH=%s\n' "$state_root/audit.jsonl"
+    printf 'PRDB_BENCH_COPY_TIMINGS=%s\n' "$copy_timings"
 } > "$supervisor_env"
 {
     printf 'PRDB_GATEWAY_ARGS=%s\n' "$(env_escape_words --bind 127.0.0.1:""$port"" --control-bind 127.0.0.1:""$control_port"" --service-socket "$socket" --service-uid "$uid" --connections-per-ip 10000 --auth-failures-per-ip 256 --workers 64 --queue-capacity 256 --idle-timeout-ms 600000 --accept-poll-interval-ms 1 --max-total-result-bytes 2147483648)"
@@ -237,6 +249,10 @@ chmod 600 "$supervisor_env" "$gateway_env"
 # need) comes from with_delegated_cgroup.sh alone; the systemd-level
 # UMask/NoNewPrivileges/ProtectSystem/ProtectHome/ReadWritePaths hardening
 # below still applies regardless.
+supervisor_stderr=
+if ((copy_timings)); then
+    supervisor_stderr="StandardError=append:$state_root/supervisor.log"
+fi
 cat > "$unit_root/$supervisor_unit" <<EOF
 [Unit]
 Description=PRDB benchmark supervisor instance $name
@@ -248,6 +264,7 @@ Delegate=cpu memory pids
 RuntimeDirectory=prdb/$name
 RuntimeDirectoryMode=0700
 EnvironmentFile=$supervisor_env
+$supervisor_stderr
 ExecStart=$exec_root/with_delegated_cgroup.sh $exec_root/prdb-supervisor \$PRDB_SUPERVISOR_ARGS
 Restart=on-failure
 RestartSec=2s

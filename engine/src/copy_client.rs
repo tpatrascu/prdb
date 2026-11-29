@@ -22,7 +22,7 @@ use crate::credentials::TOKEN_SECRET_BYTES;
 use crate::transaction::InsertInput;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Target rows/bytes per COPY chunk. The server-side admission ceiling
@@ -49,6 +49,16 @@ impl CopyClientLimits {
 pub struct CopyOutcome {
     pub rows_loaded: u64,
     pub chunks_committed: u64,
+}
+
+/// Client-side observations of each COPY attempt. A failed upload may not
+/// have an invocation ID. A reconnect after a stale connection is separate
+/// from a retry after a confirmed commit conflict.
+pub struct CopyAttempt {
+    pub attempt: u32,
+    pub invocation_id: Option<[u8; 16]>,
+    pub upload_and_seal: Duration,
+    pub outcome: &'static str,
 }
 
 #[derive(Debug)]
@@ -110,6 +120,30 @@ pub fn encode_copy_chunk(
 #[allow(clippy::too_many_arguments)]
 pub fn run_copy_chunk(
     address: SocketAddr,
+    credentials: ClientCredentials,
+    sql_data: &[u8],
+    copy_rows_payload: &[u8],
+    requested_scope: &[u8],
+    receipt: &Path,
+    deadline_ms: u64,
+    persistent: &mut Option<PersistentAutocommitConnection>,
+) -> Result<AutocommitOutcome, String> {
+    run_copy_chunk_observed(
+        address,
+        credentials,
+        sql_data,
+        copy_rows_payload,
+        requested_scope,
+        receipt,
+        deadline_ms,
+        persistent,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_copy_chunk_observed(
+    address: SocketAddr,
     mut credentials: ClientCredentials,
     sql_data: &[u8],
     copy_rows_payload: &[u8],
@@ -117,6 +151,7 @@ pub fn run_copy_chunk(
     receipt: &Path,
     deadline_ms: u64,
     persistent: &mut Option<PersistentAutocommitConnection>,
+    mut observer: Option<&mut dyn FnMut(CopyAttempt)>,
 ) -> Result<AutocommitOutcome, String> {
     let io_timeout = Duration::from_millis(deadline_ms.max(10_000));
     let token_id = credentials.token_id;
@@ -143,7 +178,8 @@ pub fn run_copy_chunk(
     let mut client_dropped = false;
     let outcome_result = retry_autocommit_conflict(
         MAX_CONFLICT_ATTEMPTS,
-        |_attempt_number| -> Result<AutocommitOutcome, String> {
+        |attempt| -> Result<AutocommitOutcome, String> {
+            let mut upload_started = observer.is_some().then(Instant::now);
             let mut upload = client.upload_sql_text_with_copy_rows_and_seal(
                 requested_scope,
                 sql_data,
@@ -151,12 +187,21 @@ pub fn run_copy_chunk(
                 deadline_ms,
             );
             if was_reused && matches!(upload, Err(ClientSubmitError::Io(_))) {
+                if let (Some(observer), Some(started)) = (observer.as_mut(), upload_started) {
+                    observer(CopyAttempt {
+                        attempt,
+                        invocation_id: None,
+                        upload_and_seal: started.elapsed(),
+                        outcome: "stale_connection",
+                    });
+                }
                 let mut secret_copy = *master_secret;
                 client = SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
                     address, token_id, &mut secret_copy, io_timeout,
                 )
                 .map_err(|error| error.to_string())?;
                 was_reused = false;
+                upload_started = observer.is_some().then(Instant::now);
                 upload = client.upload_sql_text_with_copy_rows_and_seal(
                     requested_scope,
                     sql_data,
@@ -164,22 +209,42 @@ pub fn run_copy_chunk(
                     deadline_ms,
                 );
             }
-            let invocation_id = upload.map_err(|error| error.to_string())?;
-            match client.start(invocation_id, receipt) {
-                Ok(mut started) => drain_to_terminal(&mut started),
-                Err(ClientSubmitError::OutcomeUncertain(_)) => {
-                    client_dropped = true;
-                    reconcile_uncertain_start(
-                        address,
-                        token_id,
-                        &master_secret,
-                        io_timeout,
-                        invocation_id,
-                        deadline_ms,
-                    )
-                }
-                Err(error) => Err(error.to_string()),
+            let upload_and_seal = upload_started.map(|started| started.elapsed());
+            let invocation_id = upload.as_ref().ok().copied();
+            let result = upload
+                .map_err(|error| error.to_string())
+                .and_then(|invocation_id| match client.start(invocation_id, receipt) {
+                    Ok(mut started) => drain_to_terminal(&mut started),
+                    Err(ClientSubmitError::OutcomeUncertain(_)) => {
+                        client_dropped = true;
+                        reconcile_uncertain_start(
+                            address,
+                            token_id,
+                            &master_secret,
+                            io_timeout,
+                            invocation_id,
+                            deadline_ms,
+                        )
+                    }
+                    Err(error) => Err(error.to_string()),
+                });
+            if let (Some(observer), Some(upload_and_seal)) = (observer.as_mut(), upload_and_seal) {
+                observer(CopyAttempt {
+                    attempt,
+                    invocation_id,
+                    upload_and_seal,
+                    outcome: match result {
+                        Ok(AutocommitOutcome::Completed) => "committed",
+                        Ok(AutocommitOutcome::ResultLost) => "result_lost",
+                        Ok(AutocommitOutcome::Conflict) => "conflict",
+                        Ok(AutocommitOutcome::Failed) => "failed",
+                        Ok(AutocommitOutcome::Unknown) => "unknown",
+                        Err(_) if invocation_id.is_none() => "upload_error",
+                        Err(_) => "start_or_drain_error",
+                    },
+                });
             }
+            result
         },
         |outcome| matches!(outcome, AutocommitOutcome::Conflict),
         |_attempt_number, _max_attempts| {},

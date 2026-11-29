@@ -44,3 +44,9 @@ Crash tests compare committed rows/indexes/catalog/audit/outcomes after restart.
 ## Completion and Handoff
 
 Maintain feature/spec-to-test coverage with real test paths, exact commands/profile/results and unverified gates. Run relevant component checks then the required workspace/release/target gates from AGENTS.md. Missing tools or skipped confinement are unresolved gates. Do not claim production/security audit readiness from prototype tests. First behavior: a repeatable confined-artifact launch harness with one successful fixture and constructor-time denial, after toolchain and sandbox prerequisites.
+
+## COPY import throughput
+
+Build the release artifacts with `nix develop --no-update-lock-file -c make -f engine/sdk/Makefile release-profile`, then run `nix develop --no-update-lock-file -c python3 engine/tools/benchmark_copy.py` from the checkout. The runner screens five configurations at 0.1 GB and compares the winner with the control at 1 GB. Pass `--screen-only` to stop after the five smaller loads. Each trial uses a fresh, delegated benchmark instance under `$HOME/tmp/prdb-tests/runs/`. The runner stops the services, checks the persisted row counts, and removes the trial state. The artifact hashes, logs, and summaries remain under the printed `$HOME/tmp/prdb-tests/copy-results/` directory.
+
+Throughput is committed COPY rows divided by wall time between the first COPY submission and the last COPY outcome. Provisioning and statistics refresh times are reported separately. Client timings include PREPARE, upload, and SEAL. Server timings measure worker launch, the sum of trusted StageInserts handling per invocation, commit, and writer acquisition inside commit. Percentiles use successful invocations. The report keeps failed attempts and retries separate and records the supervisor cgroup's memory peak and allocated redb file bytes.

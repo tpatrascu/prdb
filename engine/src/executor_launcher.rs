@@ -715,10 +715,17 @@ fn launch_latency_logging_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("PRDB_LOG_LAUNCH_LATENCY").is_some())
 }
 
-fn log_launch_latency(kind: &str, elapsed: Duration) {
+fn log_launch_latency(kind: &str, elapsed: Duration, invocation_id: [u8; 16], success: bool) {
     if launch_latency_logging_enabled() {
         eprintln!(
             "prdb-executor-launch kind={kind} elapsed_us={}",
+            elapsed.as_micros()
+        );
+    }
+    if crate::copy_timing::enabled() {
+        eprintln!(
+            "copy_launch id={:032x} kind={kind} success={success} launch_us={}",
+            u128::from_be_bytes(invocation_id),
             elapsed.as_micros()
         );
     }
@@ -751,7 +758,7 @@ pub fn start_and_launch_executor_selected<T, E>(
                 admit,
                 worker,
             );
-            log_launch_latency("warm", launch_started.elapsed());
+            log_launch_latency("warm", launch_started.elapsed(), invocation_id, result.is_ok());
             return result;
         }
         trigger_pool_replenish(&pool_key, config);
@@ -796,7 +803,7 @@ pub fn start_and_launch_executor_selected<T, E>(
             Ok((admitted, worker))
         },
     );
-    log_launch_latency("cold", launch_started.elapsed());
+    log_launch_latency("cold", launch_started.elapsed(), invocation_id, result.is_ok());
     result
 }
 

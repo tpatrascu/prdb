@@ -730,6 +730,7 @@ fn generate_scope(
 enum LoadWorkItem {
     Sql(String),
     Copy {
+        table: &'static str,
         sql_data: Vec<u8>,
         copy_rows: Vec<u8>,
         row_count: usize,
@@ -743,6 +744,8 @@ fn generate_and_load_data(
     query_dir: &Path,
 ) -> Result<(), String> {
     let load_threads = cfg.load_threads.max(1);
+    let copy_timings = env::var_os("PRDB_BENCH_COPY_TIMINGS").is_some_and(|value| value == "1");
+    let load_clock = Instant::now();
     let (sender, receiver) = mpsc::sync_channel::<LoadWorkItem>(load_threads * 4);
     let receiver = Arc::new(Mutex::new(receiver));
     let failed = Arc::new(AtomicBool::new(false));
@@ -788,6 +791,7 @@ fn generate_and_load_data(
                 }
             };
             let mut persistent = None;
+            let mut copy_chunk = 0;
             loop {
                 let item = {
                     let rx = receiver.lock().unwrap();
@@ -818,11 +822,26 @@ fn generate_and_load_data(
                         (autocommit_result(outcome), sql.trim_end().to_owned())
                     }
                     LoadWorkItem::Copy {
+                        table,
                         sql_data,
                         copy_rows,
                         row_count,
                     } => {
-                        let outcome = prdb_engine::copy_client::run_copy_chunk(
+                        copy_chunk += 1;
+                        let mut observe = |sample: prdb_engine::copy_client::CopyAttempt| {
+                            let invocation_id = sample.invocation_id.map_or_else(
+                                || "-".to_owned(),
+                                |id| format!("{:032x}", u128::from_be_bytes(id)),
+                            );
+                            eprintln!(
+                                "copy_attempt worker={worker_id} chunk={copy_chunk} table={table} attempt={} id={invocation_id} rows={row_count} bytes={} outcome={} upload_us={}",
+                                sample.attempt,
+                                copy_rows.len(),
+                                sample.outcome,
+                                sample.upload_and_seal.as_micros()
+                            );
+                        };
+                        let outcome = prdb_engine::copy_client::run_copy_chunk_observed(
                             address,
                             call_credentials,
                             sql_data,
@@ -831,7 +850,17 @@ fn generate_and_load_data(
                             &receipt_path,
                             60_000,
                             &mut persistent,
+                            copy_timings.then_some(&mut observe as &mut dyn FnMut(_)),
                         );
+                        if copy_timings {
+                            let end_us = load_clock.elapsed().as_micros();
+                            let start_us = t0.duration_since(load_clock).as_micros();
+                            eprintln!(
+                                "copy_batch worker={worker_id} chunk={copy_chunk} table={table} rows={row_count} bytes={} success={} start_us={start_us} end_us={end_us}",
+                                copy_rows.len(),
+                                matches!(outcome, Ok(prdb_engine::client_sql_runner::AutocommitOutcome::Completed)),
+                            );
+                        }
                         (
                             autocommit_result(outcome),
                             format!("<COPY chunk, {row_count} rows>"),
@@ -867,7 +896,7 @@ fn generate_and_load_data(
             .map_err(|_| "load worker pool closed unexpectedly".to_owned())
     };
     let load_copy_chunk = |schema: &str,
-                           table: &str,
+                           table: &'static str,
                            columns: &[&str],
                            copy_rows: Vec<u8>,
                            row_count: usize|
@@ -882,6 +911,7 @@ fn generate_and_load_data(
         .map_err(|e| e.to_string())?;
         sender
             .send(LoadWorkItem::Copy {
+                table,
                 sql_data,
                 copy_rows,
                 row_count,
@@ -1184,9 +1214,6 @@ fn generate_and_load_data(
     if let Some(message) = first_error.lock().unwrap().clone() {
         return Err(message);
     }
-    if result.is_ok() {
-        refresh_copy_loaded_table_statistics(cfg, &address, &["item", "h_orders", "lineitem"]);
-    }
     result
 }
 
@@ -1441,12 +1468,16 @@ fn main() {
     let result = match raw_args.get(1).map(String::as_str) {
         Some("provision") => run_provision(),
         Some("run-test") => run_test(),
+        Some("verify-load") if raw_args.len() == 4 => {
+            verify_load(Path::new(&raw_args[2]), Path::new(&raw_args[3]))
+                .map_err(|error| error.to_string())
+        }
         Some("--help") | Some("-h") | None => {
             print_top_level_help();
             return;
         }
         Some(other) => Err(format!(
-            "unknown subcommand '{other}' (expected 'provision' or 'run-test')"
+            "invalid command '{other}'; see prdb-bench --help"
         )),
     };
     if let Err(e) = result {
@@ -1461,8 +1492,45 @@ fn print_top_level_help() {
          Subcommands:\n\
          \u{20}\u{20}provision   Provision schema/workload profiles and load data into --run-dir\n\
          \u{20}\u{20}run-test    Run the measurement workload against an already-provisioned --run-dir\n\
+         \u{20}\u{20}verify-load INSTANCE_DIR RUN_DIR   Check durable benchmark row counts offline\n\
          Run `prdb-bench <subcommand> --help` for its options."
     );
+}
+
+fn verify_load(instance_dir: &Path, run_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use prdb_engine::bootstrap::ReadOnlyStorageInstance;
+    use prdb_engine::catalog_index::{lookup_relation_id_by_name, lookup_schema_id_by_name};
+    use redb::ReadableDatabase;
+    use std::ops::Bound::Included;
+
+    let (size_gb, oltp_threads) = read_provision_meta(run_dir)?;
+    let (_, items, orders) = dataset_sizes(size_gb, oltp_threads);
+    let instance = ReadOnlyStorageInstance::open(instance_dir)?;
+    let snapshot = instance.database().begin_read()?;
+    let bench = lookup_schema_id_by_name(&snapshot, "bench")?.ok_or("missing bench schema")?;
+    let rows = snapshot.open_table(prdb_engine::schema::ROWS)?;
+    let mut counts_match = true;
+    for (table, expected) in [
+        ("item", items),
+        ("h_orders", orders),
+        ("lineitem", orders * LINEITEMS_PER_ORDER),
+    ] {
+        let table_id = lookup_relation_id_by_name(&snapshot, bench, table)?
+            .ok_or_else(|| format!("missing bench.{table}"))?;
+        let mut first = [0; 32];
+        first[..16].copy_from_slice(&table_id);
+        let mut last = [u8::MAX; 32];
+        last[..16].copy_from_slice(&table_id);
+        let count = rows
+            .range::<&[u8]>((Included(first.as_slice()), Included(last.as_slice())))?
+            .try_fold(0, |count, entry| entry.map(|_| count + 1))?;
+        println!("{table} rows={count} expected={expected}");
+        counts_match &= count == expected;
+    }
+    if !counts_match {
+        return Err("durable benchmark row counts differ from provisioned dataset".into());
+    }
+    Ok(())
 }
 
 /// Provision schema/workload profiles and load data into a persistent
@@ -1516,6 +1584,16 @@ fn run_provision() -> Result<(), String> {
     println!(
         "prdb-bench: data load completed in {:?}",
         load_started.elapsed()
+    );
+    let address = cfg
+        .address
+        .parse()
+        .map_err(|e| format!("invalid address: {e}"))?;
+    let refresh_started = Instant::now();
+    refresh_copy_loaded_table_statistics(&cfg, &address, &["item", "h_orders", "lineitem"]);
+    println!(
+        "prdb-bench: statistics refresh finished in {:?}",
+        refresh_started.elapsed()
     );
 
     write_query_files(&query_dir)?;

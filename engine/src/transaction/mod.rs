@@ -70,7 +70,7 @@ use information_schema::*;
 use redb::{Database, ReadableDatabase};
 use scans_and_indexes::*;
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 impl<'db> InvocationTransaction<'db> {
     /// Principal identities that authored the transaction's final staged rows.
@@ -476,15 +476,33 @@ impl<'db> InvocationTransaction<'db> {
     /// Commit rows, engine sequence, and durable COMMITTED outcome in one redb write transaction.
     pub fn commit(self) -> Result<u64, TransactionError> {
         let started_at = Instant::now();
+        let invocation_id = self.invocation_id;
         let metrics = self.coordination.admission_metrics.clone();
-        let result = self.commit_inner();
+        let writer_wait = Cell::new(None);
+        let result = self.commit_inner(&writer_wait);
+        let elapsed = started_at.elapsed();
         if let Some(metrics) = metrics {
-            metrics.record_commit_latency(started_at.elapsed());
+            metrics.record_commit_latency(elapsed);
+        }
+        if crate::copy_timing::enabled() {
+            let writer_wait_us = writer_wait
+                .get()
+                .map_or_else(|| "-".to_owned(), |wait| wait.as_micros().to_string());
+            eprintln!(
+                "copy_commit id={:032x} success={} commit_us={} writer_wait_us={writer_wait_us}",
+                u128::from_be_bytes(invocation_id),
+                result.is_ok(),
+                elapsed.as_micros()
+            );
         }
         result
     }
 
-    pub(super) fn commit_inner(mut self) -> Result<u64, TransactionError> {
+    pub(crate) fn invocation_id(&self) -> [u8; 16] {
+        self.invocation_id
+    }
+
+    fn commit_inner(mut self, writer_wait: &Cell<Option<Duration>>) -> Result<u64, TransactionError> {
         if self.aborted {
             if !self.outcome_recorded {
                 record_aborted_outcome(
@@ -593,6 +611,7 @@ impl<'db> InvocationTransaction<'db> {
                     started
                 },
                 move |elapsed| {
+                    writer_wait.set(Some(elapsed));
                     if let Some(metrics) = write_lock_wait_metrics {
                         metrics.record_write_acquisition(elapsed);
                     }

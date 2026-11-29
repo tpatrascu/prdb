@@ -17,6 +17,7 @@ pub mod client_submit;
 pub mod commit;
 pub mod copy_client;
 pub mod copy_rows;
+mod copy_timing;
 pub mod credentials;
 pub mod ddl_fence;
 pub mod ddl_sql;
