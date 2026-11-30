@@ -1808,6 +1808,24 @@ static int32_t parse_delete_stmt(sql_parser *p, prdb_sql_delete_ast **out) {
     return PRDB_SDK_SQL_OK;
 }
 
+static int32_t parse_inner_stmt(sql_parser *p, prdb_sql_stmt_ast *out) {
+    if (tok_is_kw(p, "SELECT") || tok_is_kw(p, "WITH")) {
+        out->kind = PRDB_SQL_STMT_SELECT;
+        return parse_select_stmt(p, 0, &out->u.select);
+    } else if (tok_is_kw(p, "INSERT")) {
+        out->kind = PRDB_SQL_STMT_INSERT;
+        return parse_insert_stmt(p, &out->u.insert);
+    } else if (tok_is_kw(p, "UPDATE")) {
+        out->kind = PRDB_SQL_STMT_UPDATE;
+        return parse_update_stmt(p, &out->u.update);
+    } else if (tok_is_kw(p, "DELETE")) {
+        out->kind = PRDB_SQL_STMT_DELETE;
+        return parse_delete_stmt(p, &out->u.del);
+    }
+    p->err_off = p->cur.offset;
+    return PRDB_SDK_SQL_UNSUPPORTED_STATEMENT;
+}
+
 PRDB_SDK_INTERNAL int32_t prdb_sql_parse_statement_v1(
     prdb_sql_arena *arena, const uint8_t *sql, uint64_t sql_len,
     prdb_sql_stmt_ast *out, uint32_t *error_offset_out) {
@@ -1828,21 +1846,29 @@ PRDB_SDK_INTERNAL int32_t prdb_sql_parse_statement_v1(
     status = next_tok(&p);
     if (status != PRDB_SDK_SQL_OK) goto fail;
 
-    if (tok_is_kw(&p, "SELECT") || tok_is_kw(&p, "WITH")) {
-        out->kind = PRDB_SQL_STMT_SELECT;
-        status = parse_select_stmt(&p, 0, &out->u.select);
-    } else if (tok_is_kw(&p, "INSERT")) {
-        out->kind = PRDB_SQL_STMT_INSERT;
-        status = parse_insert_stmt(&p, &out->u.insert);
-    } else if (tok_is_kw(&p, "UPDATE")) {
-        out->kind = PRDB_SQL_STMT_UPDATE;
-        status = parse_update_stmt(&p, &out->u.update);
-    } else if (tok_is_kw(&p, "DELETE")) {
-        out->kind = PRDB_SQL_STMT_DELETE;
-        status = parse_delete_stmt(&p, &out->u.del);
+    if (tok_is_kw(&p, "EXPLAIN")) {
+        uint8_t analyze = 0;
+        status = next_tok(&p);
+        if (status != PRDB_SDK_SQL_OK) goto fail;
+        if (tok_is_kw(&p, "ANALYZE")) {
+            analyze = 1;
+            status = next_tok(&p);
+            if (status != PRDB_SDK_SQL_OK) goto fail;
+        }
+        prdb_sql_stmt_ast *inner = (prdb_sql_stmt_ast *)prdb_sql_arena_alloc(
+            arena, sizeof(prdb_sql_stmt_ast), 8);
+        if (inner == NULL) {
+            status = PRDB_SDK_SQL_LIMIT_EXCEEDED;
+            goto fail;
+        }
+        memset(inner, 0, sizeof(*inner));
+        status = parse_inner_stmt(&p, inner);
+        if (status != PRDB_SDK_SQL_OK) goto fail;
+        out->kind = PRDB_SQL_STMT_EXPLAIN;
+        out->u.explain.analyze = analyze;
+        out->u.explain.inner = inner;
     } else {
-        status = PRDB_SDK_SQL_UNSUPPORTED_STATEMENT;
-        p.err_off = p.cur.offset;
+        status = parse_inner_stmt(&p, out);
     }
     if (status != PRDB_SDK_SQL_OK) goto fail;
     if (p.cur.kind == TOK_SEMI) {

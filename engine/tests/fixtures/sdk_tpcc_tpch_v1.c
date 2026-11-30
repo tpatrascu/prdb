@@ -630,6 +630,20 @@ int main(void) {
                "GROUP BY SUBSTRING(c_phone FROM 1 FOR 2) ORDER BY cntrycode;");
     assert(ctx.result_rows == 1);
 
+    /* Query plan profiling: EXPLAIN and EXPLAIN ANALYZE */
+    run_sql_ok(&ctx, &host,
+               "EXPLAIN SELECT w_id, w_ytd FROM warehouse WHERE w_id = 1 LIMIT 1;");
+    assert(ctx.result_rows >= 2);
+
+    run_sql_ok(&ctx, &host,
+               "EXPLAIN ANALYZE SELECT l_returnflag, COUNT(*) FROM lineitem "
+               "GROUP BY l_returnflag ORDER BY l_returnflag ASC LIMIT 10;");
+    assert(ctx.result_rows >= 3);
+
+    run_sql_ok(&ctx, &host,
+               "EXPLAIN UPDATE warehouse SET w_ytd = w_ytd + 10.00 WHERE w_id = 1;");
+    assert(ctx.result_rows >= 2);
+
     printf("TPC-C and TPC-H v1 SQL suite passed!\n");
     return 0;
 }

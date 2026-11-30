@@ -86,7 +86,12 @@ int32_t prdb_sdk_sql_spill_hash_join_v1(
     result = check_cancel(check_cancelled, cancel_context);
     if (result != PRDB_SDK_SQL_SPILL_JOIN_OK) goto cleanup;
 
+    /* Reuse left_block (128 * record_bytes) as 8 partition write buffers of
+     * 16 records each during the partitioning phase (zero extra heap). */
+    const uint32_t buf_cap =
+        PRDB_SDK_SQL_SPILL_JOIN_BLOCK_ROWS / PRDB_SDK_SQL_SPILL_JOIN_PARTITIONS;
     for (uint32_t side = 0; side < 2; ++side) {
+        uint32_t buf_fill[PRDB_SDK_SQL_SPILL_JOIN_PARTITIONS] = {0};
         prdb_sdk_sql_spill_join_source_v1_fn source =
             side == 0 ? left_source : right_source;
         void *source_context = side == 0 ? left_source_context
@@ -111,13 +116,41 @@ int32_t prdb_sdk_sql_spill_hash_join_v1(
             stream_index = side * PRDB_SDK_SQL_SPILL_JOIN_PARTITIONS +
                            partition;
             if (counts[side][partition] == UINT64_MAX ||
-                counts[side][partition] >= UINT64_MAX / record_bytes ||
-                prdb_sdk_spill_append_v1(host, &streams[stream_index], record,
-                                         record_bytes) != 0) {
+                counts[side][partition] >= UINT64_MAX / record_bytes) {
                 result = PRDB_SDK_SQL_SPILL_JOIN_BROKER_ERROR;
                 goto cleanup;
             }
+            uint8_t *pbuf =
+                left_block + (size_t)partition * buf_cap * record_bytes;
+            memcpy(pbuf + (size_t)buf_fill[partition] * record_bytes, record,
+                   record_bytes);
+            ++buf_fill[partition];
             ++counts[side][partition];
+            if (buf_fill[partition] == buf_cap) {
+                if (prdb_sdk_spill_append_v1(
+                        host, &streams[stream_index], pbuf,
+                        (uint64_t)buf_fill[partition] * record_bytes) != 0) {
+                    result = PRDB_SDK_SQL_SPILL_JOIN_BROKER_ERROR;
+                    goto cleanup;
+                }
+                buf_fill[partition] = 0;
+            }
+        }
+        for (uint32_t partition = 0;
+             partition < PRDB_SDK_SQL_SPILL_JOIN_PARTITIONS; ++partition) {
+            if (buf_fill[partition] > 0) {
+                uint32_t stream_index =
+                    side * PRDB_SDK_SQL_SPILL_JOIN_PARTITIONS + partition;
+                uint8_t *pbuf =
+                    left_block + (size_t)partition * buf_cap * record_bytes;
+                if (prdb_sdk_spill_append_v1(
+                        host, &streams[stream_index], pbuf,
+                        (uint64_t)buf_fill[partition] * record_bytes) != 0) {
+                    result = PRDB_SDK_SQL_SPILL_JOIN_BROKER_ERROR;
+                    goto cleanup;
+                }
+                buf_fill[partition] = 0;
+            }
         }
     }
     for (uint32_t index = 0; index < created; ++index) {

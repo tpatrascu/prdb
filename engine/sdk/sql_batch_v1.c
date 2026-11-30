@@ -126,6 +126,34 @@ static int32_t forward_statement_failure(void *opaque, uint32_t reason) {
     return context->base->statement_failure(context->base->context, reason);
 }
 
+static int32_t forward_optimizer_request(
+    void *opaque, uint16_t operation, const uint8_t *request,
+    uint64_t request_len, uint8_t *response, uint64_t response_capacity,
+    uint64_t *response_len) {
+    batch_host_context *context = (batch_host_context *)opaque;
+    if (context == NULL || context->base == NULL ||
+        context->base->optimizer_request == NULL) {
+        return PRDB_QUERY_CALLBACK_INVALID_ARGUMENT;
+    }
+    return context->base->optimizer_request(
+        context->base->context, operation, request, request_len, response,
+        response_capacity, response_len);
+}
+
+static int32_t forward_spill_request(
+    void *opaque, uint16_t operation, const uint8_t *request,
+    uint64_t request_len, uint8_t *response, uint64_t response_capacity,
+    uint64_t *response_len) {
+    batch_host_context *context = (batch_host_context *)opaque;
+    if (context == NULL || context->base == NULL ||
+        context->base->spill_request == NULL) {
+        return PRDB_QUERY_CALLBACK_INVALID_ARGUMENT;
+    }
+    return context->base->spill_request(
+        context->base->context, operation, request, request_len, response,
+        response_capacity, response_len);
+}
+
 static prdb_host_api_v1 wrap_host(batch_host_context *context) {
     prdb_host_api_v1 host = {0};
     host.struct_size = sizeof(host);
@@ -135,6 +163,14 @@ static prdb_host_api_v1 wrap_host(batch_host_context *context) {
     host.planner_request = forward_planner_request;
     host.write_result = frame_result;
     host.statement_failure = forward_statement_failure;
+    if (context != NULL && context->base != NULL &&
+        context->base->optimizer_request != NULL) {
+        host.optimizer_request = forward_optimizer_request;
+    }
+    if (context != NULL && context->base != NULL &&
+        context->base->spill_request != NULL) {
+        host.spill_request = forward_spill_request;
+    }
     return host;
 }
 

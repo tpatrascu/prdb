@@ -319,18 +319,27 @@ typedef enum prdb_sql_stmt_kind {
     PRDB_SQL_STMT_SELECT = 1,
     PRDB_SQL_STMT_INSERT,
     PRDB_SQL_STMT_UPDATE,
-    PRDB_SQL_STMT_DELETE
+    PRDB_SQL_STMT_DELETE,
+    PRDB_SQL_STMT_EXPLAIN
 } prdb_sql_stmt_kind;
 
-typedef struct prdb_sql_stmt_ast {
+typedef struct prdb_sql_stmt_ast prdb_sql_stmt_ast;
+
+typedef struct prdb_sql_explain_ast {
+    uint8_t analyze;
+    prdb_sql_stmt_ast *inner;
+} prdb_sql_explain_ast;
+
+struct prdb_sql_stmt_ast {
     prdb_sql_stmt_kind kind;
     union {
         prdb_sql_select_ast *select;
         prdb_sql_insert_ast *insert;
         prdb_sql_update_ast *update;
         prdb_sql_delete_ast *del;
+        prdb_sql_explain_ast explain;
     } u;
-} prdb_sql_stmt_ast;
+};
 
 /* Parse any SQL statement (SELECT/WITH, INSERT, UPDATE, DELETE) into arena. */
 PRDB_SDK_INTERNAL int32_t prdb_sql_parse_statement_v1(
