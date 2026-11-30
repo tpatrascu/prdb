@@ -408,6 +408,66 @@ impl RowSnapshot {
         Ok((row_ids, complete))
     }
 
+    /// Scan up to `limit` committed rows for `table_id` strictly after
+    /// `after_row_id`, returning both row IDs and their raw encoded `RowRecord`
+    /// bytes in a single B-tree range pass.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scan_rows_after(
+        &self,
+        table_id: [u8; 16],
+        after_row_id: Option<[u8; 16]>,
+        limit: usize,
+    ) -> Result<(Vec<([u8; 16], Vec<u8>)>, bool), SnapshotError> {
+        if table_id == [0; 16] {
+            return Err(SnapshotError::InvalidTableId);
+        }
+        if after_row_id.is_some_and(|row_id| row_id == [0; 16]) {
+            return Err(SnapshotError::InvalidCursor);
+        }
+        if limit == 0 || limit > MAX_ROW_SCAN_PAGE {
+            return Err(SnapshotError::InvalidScanLimit);
+        }
+
+        let mut start_key = Vec::with_capacity(32);
+        start_key.extend_from_slice(&table_id);
+        if let Some(row_id) = after_row_id {
+            start_key.extend_from_slice(&row_id);
+        }
+        let table = self
+            .transaction
+            .open_table(ROWS)
+            .map_err(|error| SnapshotError::Storage(error.to_string()))?;
+        let mut rows = Vec::with_capacity(limit);
+        for entry in table
+            .range::<&[u8]>(start_key.as_slice()..)
+            .map_err(|error| SnapshotError::Storage(error.to_string()))?
+        {
+            let (key, value) = entry.map_err(|error| SnapshotError::Storage(error.to_string()))?;
+            let key = key.value();
+            if !key.starts_with(&table_id) {
+                break;
+            }
+            if key.len() != 32 {
+                return Err(SnapshotError::InvalidRowKey);
+            }
+            let row_id: [u8; 16] = key[16..]
+                .try_into()
+                .map_err(|_| SnapshotError::InvalidRowKey)?;
+            if row_id == [0; 16] {
+                return Err(SnapshotError::InvalidRowKey);
+            }
+            if after_row_id.is_some_and(|after| row_id <= after) {
+                continue;
+            }
+            rows.push((row_id, value.value().to_vec()));
+            if rows.len() == limit {
+                break;
+            }
+        }
+        let complete = rows.len() < limit;
+        Ok((rows, complete))
+    }
+
     /// Read one logical index locator from this invocation's pinned snapshot.
     pub fn get_index_version(&self, key: &[u8]) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         let table = self.transaction.open_table(INDEXES)?;

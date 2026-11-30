@@ -347,7 +347,7 @@ int32_t prdb_sdk_index_ranges_open_v1(
     if (payload[1] != 1 || payload_len < 4)
         return PRDB_SDK_BATCH_INVALID_PAYLOAD;
     group_count = read_u16(payload, 2);
-    if (group_count == 0 || group_count > PRDB_SDK_BATCH_MAX_ROWS)
+    if (group_count == 0 || group_count > PRDB_SDK_INDEX_RANGES_MAX_PROBES)
         return PRDB_SDK_BATCH_INVALID_PAYLOAD;
 
     for (uint16_t group_index = 0; group_index < group_count; ++group_index) {

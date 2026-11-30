@@ -1,13 +1,14 @@
 use super::*;
 use crate::authorization::{
-    AuthorizationContext, AuthorizedProjection, SanitizedCell, project_row,
+    AuthorizationContext, AuthorizedProjection, SanitizedCell,
+    is_unconditionally_readable_projection, project_row,
 };
 use crate::index_key::{DeriveIndexKeyError, derive_index_key, encode_sql_tuple};
-use crate::overlay::{RowId, StagedRow};
+use crate::overlay::{ResolvedRow, RowId, StagedRow};
 use crate::row_record::RowRecord;
 use crate::snapshot::MAX_ROW_SCAN_PAGE;
 use crate::tuple::{ScalarValue, decode_tuple};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 impl<'db> InvocationTransaction<'db> {
     pub fn read(&mut self, id: RowId) -> Result<Option<Vec<u8>>, TransactionError> {
@@ -102,33 +103,144 @@ impl<'db> InvocationTransaction<'db> {
                 None => {}
             }
             self.capture_authority_dependencies(projection.context, projection.dependencies)?;
-            let (snapshot_ids, snapshot_complete) = {
+            let (snapshot_rows, snapshot_complete) = {
                 self.pinned_snapshot()?
-                    .scan_row_ids_after(table_id, after_row_id, max_scanned)
+                    .scan_rows_after(table_id, after_row_id, max_scanned)
                     .map_err(map_snapshot_scan_error)?
             };
             let (overlay_ids, overlay_complete) =
                 self.overlay
                     .row_ids_after(table_id, after_row_id, max_scanned)?;
+            let unconditional_allow = is_unconditionally_readable_projection(
+                projection.context,
+                projection.grants,
+                projection.policies,
+                projection.schema_id,
+                table_id,
+                projection.column_ids,
+            )
+            .map_err(TransactionError::Authorization)?;
 
-            let mut row_ids = snapshot_ids;
-            row_ids.extend(overlay_ids);
-            row_ids.sort_unstable();
-            row_ids.dedup();
-            row_ids.truncate(max_scanned);
-            self.charge_scan_work(row_ids.len())?;
-            let complete = snapshot_complete && overlay_complete && row_ids.len() < max_scanned;
-            let after_row_id = row_ids.last().copied();
-            let mut rows = Vec::with_capacity(row_ids.len());
-            for row in &row_ids {
-                let id = RowId {
-                    table: table_id,
-                    row: *row,
-                };
-                if let Some(cells) = self.read_authorized(id, projection)? {
-                    rows.push((id, cells));
+            let overlay_empty = overlay_ids.is_empty() && self.overlay.staged_row_count()? == 0;
+            let (complete, after_row_id, rows) = if overlay_empty {
+                self.charge_scan_work(snapshot_rows.len())?;
+                let complete =
+                    snapshot_complete && overlay_complete && snapshot_rows.len() < max_scanned;
+                let after_row_id = snapshot_rows.last().map(|(row, _)| *row);
+                let mut rows = Vec::with_capacity(snapshot_rows.len());
+                for (row, raw_bytes) in snapshot_rows {
+                    let id = RowId {
+                        table: table_id,
+                        row,
+                    };
+                    let record =
+                        RowRecord::decode(&raw_bytes).map_err(TransactionError::CorruptRow)?;
+                    let tuple = decode_tuple(
+                        projection.columns,
+                        projection.schema_version,
+                        &record.payload,
+                    )
+                    .map_err(TransactionError::Tuple)?;
+                    if unconditional_allow {
+                        let cells = tuple
+                            .values
+                            .into_iter()
+                            .map(|value| match value {
+                                Some(value) => SanitizedCell::Value(value),
+                                None => SanitizedCell::Null,
+                            })
+                            .collect();
+                        rows.push((id, cells));
+                    } else if let Some(cells) = project_row(
+                        projection.context,
+                        projection.grants,
+                        projection.policies,
+                        projection.schema_id,
+                        table_id,
+                        projection.column_ids,
+                        &tuple.values,
+                    )
+                    .map_err(TransactionError::Authorization)?
+                    {
+                        rows.push((id, cells));
+                    }
                 }
-            }
+                (complete, after_row_id, rows)
+            } else {
+                let mut snapshot_map: HashMap<[u8; 16], Vec<u8>> =
+                    HashMap::with_capacity(snapshot_rows.len());
+                let mut row_ids = Vec::with_capacity(snapshot_rows.len() + overlay_ids.len());
+                for (row, raw_bytes) in snapshot_rows {
+                    row_ids.push(row);
+                    snapshot_map.insert(row, raw_bytes);
+                }
+                row_ids.extend(overlay_ids);
+                row_ids.sort_unstable();
+                row_ids.dedup();
+                row_ids.truncate(max_scanned);
+                self.charge_scan_work(row_ids.len())?;
+                let complete = snapshot_complete && overlay_complete && row_ids.len() < max_scanned;
+                let after_row_id = row_ids.last().copied();
+                let mut rows = Vec::with_capacity(row_ids.len());
+                for row in &row_ids {
+                    let id = RowId {
+                        table: table_id,
+                        row: *row,
+                    };
+                    let decoded_snapshot = if let Some(raw_bytes) = snapshot_map.get(row) {
+                        Some(RowRecord::decode(raw_bytes).map_err(TransactionError::CorruptRow)?)
+                    } else {
+                        self.pinned_snapshot()?
+                            .get(&row_key(id))
+                            .map_err(|error| TransactionError::Storage(error.to_string()))?
+                            .map(|bytes| RowRecord::decode(&bytes))
+                            .transpose()
+                            .map_err(TransactionError::CorruptRow)?
+                    };
+                    let payload =
+                        match self.overlay.read_for_actor(&id, self.principal_id, |_| {
+                            decoded_snapshot
+                                .as_ref()
+                                .map(|record| record.payload.as_slice())
+                        })? {
+                            Some(
+                                ResolvedRow::OverlayValue(bytes)
+                                | ResolvedRow::SnapshotValue(bytes),
+                            ) => Some(bytes.to_vec()),
+                            None => None,
+                        };
+                    let Some(payload) = payload else {
+                        continue;
+                    };
+                    let tuple =
+                        decode_tuple(projection.columns, projection.schema_version, &payload)
+                            .map_err(TransactionError::Tuple)?;
+                    if unconditional_allow {
+                        let cells = tuple
+                            .values
+                            .into_iter()
+                            .map(|value| match value {
+                                Some(value) => SanitizedCell::Value(value),
+                                None => SanitizedCell::Null,
+                            })
+                            .collect();
+                        rows.push((id, cells));
+                    } else if let Some(cells) = project_row(
+                        projection.context,
+                        projection.grants,
+                        projection.policies,
+                        projection.schema_id,
+                        table_id,
+                        projection.column_ids,
+                        &tuple.values,
+                    )
+                    .map_err(TransactionError::Authorization)?
+                    {
+                        rows.push((id, cells));
+                    }
+                }
+                (complete, after_row_id, rows)
+            };
             self.active_scan = if complete {
                 None
             } else {
@@ -223,6 +335,22 @@ impl<'db> InvocationTransaction<'db> {
         max_scanned: usize,
     ) -> Result<AuthorizedRowScanPage, TransactionError> {
         let result = (|| {
+            if let Some(cursor_ref) = cursor
+                && let Some(cached_authority) = self
+                    .active_scan
+                    .as_ref()
+                    .filter(|active| {
+                        active.table_id == table_id
+                            && active.after_row_id == cursor_ref.after_row_id
+                            && cursor_ref.invocation_id == self.invocation_id
+                            && cursor_ref.table_id == table_id
+                            && active.authority.principal_id() == self.principal_id
+                    })
+                    .map(|active| active.authority.clone())
+            {
+                let projection = cached_authority.as_projection();
+                return self.scan_authorized(table_id, cursor, max_scanned, &projection);
+            }
             let schema = self.load_catalog_table_schema(table_id)?;
             let principal_id = self.principal_id;
             let (role_ids, grants) = self.load_catalog_grants(principal_id, &schema)?;
@@ -463,6 +591,18 @@ impl<'db> InvocationTransaction<'db> {
         upper: Option<AuthorizedIndexRangeBound>,
         projection: &AuthorizedProjection<'_>,
     ) -> Result<AuthorizedIndexRangeScan, TransactionError> {
+        self.scan_catalog_index_range_with_limit(table_id, index_id, lower, upper, None, projection)
+    }
+
+    pub fn scan_catalog_index_range_with_limit(
+        &mut self,
+        table_id: [u8; 16],
+        index_id: [u8; 16],
+        lower: Option<AuthorizedIndexRangeBound>,
+        upper: Option<AuthorizedIndexRangeBound>,
+        row_limit: Option<usize>,
+        projection: &AuthorizedProjection<'_>,
+    ) -> Result<AuthorizedIndexRangeScan, TransactionError> {
         let result = (|| {
             if table_id == [0; 16]
                 || index_id == [0; 16]
@@ -585,10 +725,20 @@ impl<'db> InvocationTransaction<'db> {
                 return Ok(AuthorizedIndexRangeScan::Rows(Vec::new()));
             }
 
+            if row_limit.is_some() && self.overlay.staged_row_count()? > 0 {
+                return Ok(AuthorizedIndexRangeScan::Unavailable);
+            }
+
             let mut snapshot_candidates = Vec::new();
             let mut snapshot_bytes = 0usize;
             let mut after_key: Option<Vec<u8>> = None;
             loop {
+                let page_limit = match row_limit {
+                    Some(lim) => lim
+                        .saturating_sub(snapshot_candidates.len())
+                        .clamp(1, crate::snapshot::MAX_ROW_SCAN_PAGE),
+                    None => crate::snapshot::MAX_ROW_SCAN_PAGE,
+                };
                 let page = self
                     .pinned_snapshot()?
                     .scan_index_range(
@@ -596,7 +746,7 @@ impl<'db> InvocationTransaction<'db> {
                         snapshot_lower.clone(),
                         snapshot_upper.clone(),
                         after_key.as_deref(),
-                        crate::snapshot::MAX_ROW_SCAN_PAGE,
+                        page_limit,
                     )
                     .map_err(|error| TransactionError::Storage(error.to_string()))?;
                 snapshot_bytes = snapshot_bytes.saturating_add(
@@ -619,6 +769,12 @@ impl<'db> InvocationTransaction<'db> {
                     return Ok(AuthorizedIndexRangeScan::Unavailable);
                 }
                 snapshot_candidates.extend(page.candidates);
+                if let Some(lim) = row_limit
+                    && snapshot_candidates.len() >= lim
+                {
+                    snapshot_candidates.truncate(lim);
+                    break;
+                }
                 let Some(continuation) = page.continuation else {
                     break;
                 };
@@ -1028,14 +1184,26 @@ impl<'db> InvocationTransaction<'db> {
         lower: Option<AuthorizedIndexRangeBound>,
         upper: Option<AuthorizedIndexRangeBound>,
     ) -> Result<AuthorizedIndexRangeScan, TransactionError> {
+        self.scan_catalog_index_range_limited_for_principal(table_id, index_id, lower, upper, None)
+    }
+
+    pub fn scan_catalog_index_range_limited_for_principal(
+        &mut self,
+        table_id: [u8; 16],
+        index_id: [u8; 16],
+        lower: Option<AuthorizedIndexRangeBound>,
+        upper: Option<AuthorizedIndexRangeBound>,
+        row_limit: Option<usize>,
+    ) -> Result<AuthorizedIndexRangeScan, TransactionError> {
         let result = (|| {
             let catalog_projection = self.load_catalog_estimate_projection(table_id)?;
             self.load_catalog_indexes(&catalog_projection.schema)?;
-            self.scan_catalog_index_range(
+            self.scan_catalog_index_range_with_limit(
                 table_id,
                 index_id,
                 lower,
                 upper,
+                row_limit,
                 &catalog_projection.as_projection(),
             )
         })();

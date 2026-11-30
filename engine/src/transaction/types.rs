@@ -219,6 +219,25 @@ impl ScanAuthority {
             && self.policy_driving_columns == projection.policy_driving_columns
             && self.dependencies == projection.dependencies
     }
+
+    pub(super) fn as_projection(&self) -> AuthorizedProjection<'_> {
+        AuthorizedProjection {
+            columns: &self.columns,
+            column_ids: &self.column_ids,
+            schema_version: self.schema_version,
+            schema_id: self.schema_id,
+            context: &self.context,
+            grants: &self.grants,
+            policies: &self.policies,
+            checks: &self.checks,
+            policy_driving_columns: &self.policy_driving_columns,
+            dependencies: &self.dependencies,
+        }
+    }
+
+    pub(super) fn principal_id(&self) -> [u8; 16] {
+        self.context.principal_id
+    }
 }
 
 impl std::fmt::Display for TransactionError {

@@ -433,12 +433,32 @@ impl ExecutorMetadataConnection<'_, '_> {
         upper: Option<AuthorizedIndexRangeBound>,
         requested_column_ids: &[[u8; 16]],
     ) -> Result<ExecutorIndexRangeScan, TransactionError> {
+        self.scan_relation_index_range_limited(
+            handle,
+            index_id,
+            lower,
+            upper,
+            requested_column_ids,
+            None,
+        )
+    }
+
+    pub fn scan_relation_index_range_limited(
+        &mut self,
+        handle: &ResolvedRelationHandle,
+        index_id: [u8; 16],
+        lower: Option<AuthorizedIndexRangeBound>,
+        upper: Option<AuthorizedIndexRangeBound>,
+        requested_column_ids: &[[u8; 16]],
+        row_limit: Option<usize>,
+    ) -> Result<ExecutorIndexRangeScan, TransactionError> {
         let description = self.revalidate_relation_handle(handle)?;
         if builtin_information_schema_relation_schema(description.relation_id).is_some() {
             return Ok(ExecutorIndexRangeScan::Unavailable);
         }
         if index_id == [0; 16]
-            || (lower.is_none() && upper.is_none())
+            || (lower.is_none() && upper.is_none() && row_limit.is_none())
+            || row_limit == Some(0)
             || requested_column_ids.len() > crate::tuple::MAX_COLUMNS
             || requested_column_ids.contains(&[0; 16])
             || requested_column_ids
@@ -468,12 +488,15 @@ impl ExecutorMetadataConnection<'_, '_> {
             }
             selected
         };
-        match self.transaction.scan_catalog_index_range_for_principal(
-            description.relation_id,
-            index_id,
-            lower,
-            upper,
-        )? {
+        match self
+            .transaction
+            .scan_catalog_index_range_limited_for_principal(
+                description.relation_id,
+                index_id,
+                lower,
+                upper,
+                row_limit,
+            )? {
             AuthorizedIndexRangeScan::Unavailable => Ok(ExecutorIndexRangeScan::Unavailable),
             AuthorizedIndexRangeScan::Rows(rows) => rows
                 .into_iter()

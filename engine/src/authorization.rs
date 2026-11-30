@@ -374,6 +374,80 @@ pub fn project_row(
     Ok(Some(projected))
 }
 
+/// Returns `true` if the acting principal has unconditional SELECT permission
+/// on the schema, table, and every column in `column_ids` (i.e. an `ALLOW`
+/// policy with constant `USING (TRUE)`, no `WITH CHECK`, and no `DENY` or
+/// conditional policies matching the principal or any of its roles).
+/// When `true`, callers scanning rows may project decoded tuple values directly
+/// without re-evaluating policy ASTs per row.
+pub fn is_unconditionally_readable_projection(
+    context: &AuthorizationContext,
+    grants: &[Grant],
+    policies: &[Policy],
+    schema_id: Id,
+    table_id: Id,
+    column_ids: &[Id],
+) -> Result<bool, AuthorizationError> {
+    validate_input_sizes(context, grants.len(), policies)?;
+    if column_ids.len() > crate::tuple::MAX_COLUMNS
+        || column_ids.contains(&[0; 16])
+        || column_ids.iter().copied().collect::<HashSet<_>>().len() != column_ids.len()
+    {
+        return Err(AuthorizationError::InvalidPolicy);
+    }
+    if !has_permission(
+        context,
+        grants,
+        Operation::Usage,
+        AccessTarget::Schema(schema_id),
+    ) || !has_permission(
+        context,
+        grants,
+        Operation::Select,
+        AccessTarget::Table(table_id),
+    ) {
+        return Ok(false);
+    }
+    let target_unconditionally_allowed = |target: AccessTarget| -> bool {
+        let mut has_allow = false;
+        for policy in policies.iter().filter(|p| {
+            p.operation == Operation::Select
+                && p.target == target
+                && p.subjects.iter().any(|s| match s {
+                    Subject::Principal(id) => *id == context.principal_id,
+                    Subject::Role(id) => context.role_ids.contains(id),
+                })
+        }) {
+            if policy.effect != Effect::Allow
+                || !matches!(
+                    policy.using,
+                    Some(Expr::Literal(Some(ScalarValue::Boolean(true))))
+                )
+                || policy.with_check.is_some()
+            {
+                return false;
+            }
+            has_allow = true;
+        }
+        has_allow
+    };
+    if !target_unconditionally_allowed(AccessTarget::Table(table_id)) {
+        return Ok(false);
+    }
+    for &column_id in column_ids {
+        let target = AccessTarget::Column {
+            table_id,
+            column_id,
+        };
+        if !has_permission(context, grants, Operation::Select, target)
+            || !target_unconditionally_allowed(target)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Determine row visibility without evaluating or returning individual cells.
 pub fn row_visible(
     context: &AuthorizationContext,

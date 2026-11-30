@@ -143,6 +143,29 @@ int32_t prdb_sdk_executor_scan_index_range_v1(
     uint8_t *response, uint64_t response_capacity, uint64_t *response_len,
     prdb_sdk_index_range_v1 *range_out, uint32_t range_out_capacity);
 
+/* Bounded ordered index scan returning up to row_limit rows in ascending index
+ * key order. Both lower_bound and upper_bound may be NULL when row_limit > 0. */
+int32_t prdb_sdk_executor_scan_index_ordered_v1(
+    const prdb_host_api_v1 *host, const uint8_t executor_handle[16],
+    const uint8_t index_id[16], const prdb_sdk_value_v1 *lower_bound,
+    uint8_t lower_inclusive, const prdb_sdk_value_v1 *upper_bound,
+    uint8_t upper_inclusive, uint32_t row_limit, const uint8_t *column_ids,
+    uint16_t column_count, uint8_t *request, uint64_t request_capacity,
+    uint8_t *response, uint64_t response_capacity, uint64_t *response_len,
+    prdb_sdk_index_range_v1 *range_out, uint32_t range_out_capacity);
+
+/* Probes a unique index for an exact non-NULL key tuple. On match, sets
+ * *matched_out = 1, copies the 16-byte row handle to row_handle_out, and
+ * populates cells_out[0..cell_count_out] (borrowing response). */
+int32_t prdb_sdk_executor_probe_unique_index_v1(
+    const prdb_host_api_v1 *host, const uint8_t executor_handle[16],
+    const uint8_t index_id[16], const prdb_sdk_value_v1 *values,
+    uint16_t value_count, const uint8_t *column_ids, uint16_t column_count,
+    uint8_t *request, uint64_t request_capacity, uint8_t *response,
+    uint64_t response_capacity, uint64_t *response_len, uint8_t *matched_out,
+    uint8_t row_handle_out[16], prdb_sdk_value_v1 *cells_out,
+    uint32_t cells_capacity, uint32_t *cell_count_out);
+
 /* Probes a composite index using two to eight non-NULL leading key values. */
 int32_t prdb_sdk_executor_scan_index_prefix_v1(
     const prdb_host_api_v1 *host, const uint8_t executor_handle[16],

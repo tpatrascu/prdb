@@ -42,7 +42,7 @@ const RESOLVE_REQUEST_HEADER_BYTES: usize = EXECUTOR_RESOLVE_RELATION_REQUEST_HE
 const RESOLVE_AVAILABLE_RESPONSE_HEADER_BYTES: usize =
     crate::query_abi::EXECUTOR_RESOLVE_RELATION_AVAILABLE_RESPONSE_HEADER_BYTES as usize;
 pub const MAX_EXECUTOR_REQUESTS_PER_CONNECTION: usize = 1_048_576;
-pub const MAX_EXECUTOR_BATCH_CANDIDATES: u16 = 128;
+pub const MAX_EXECUTOR_BATCH_CANDIDATES: u16 = 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolveRelationRequest {
@@ -409,6 +409,7 @@ pub struct ScanIndexRangeRequest {
     pub lower: Option<AuthorizedIndexRangeBound>,
     pub upper: Option<AuthorizedIndexRangeBound>,
     pub column_ids: Vec<[u8; 16]>,
+    pub row_limit: Option<u32>,
 }
 
 impl ScanIndexRangeRequest {
@@ -417,7 +418,8 @@ impl ScanIndexRangeRequest {
 
     pub fn encode(&self) -> Result<Vec<u8>, ExecutorRequestError> {
         if self.index_id == [0; 16]
-            || (self.lower.is_none() && self.upper.is_none())
+            || (self.lower.is_none() && self.upper.is_none() && self.row_limit.is_none())
+            || self.row_limit == Some(0)
             || self.column_ids.len() > crate::tuple::MAX_COLUMNS
             || self.column_ids.contains(&[0; 16])
             || self
@@ -456,6 +458,9 @@ impl ScanIndexRangeRequest {
         );
         for column_id in &self.column_ids {
             payload.extend_from_slice(column_id);
+        }
+        if let Some(limit) = self.row_limit {
+            payload.extend_from_slice(&limit.to_be_bytes());
         }
         ensure_response_size(&payload)?;
         Ok(payload)
@@ -514,15 +519,32 @@ impl ScanIndexRangeRequest {
             .ok_or(ExecutorRequestError::InvalidPayload)?,
         );
         offset = count_end;
+        let cols_end = offset
+            .checked_add(column_count * 16)
+            .ok_or(ExecutorRequestError::InvalidPayload)?;
+        let row_limit = if cols_end == payload.len() {
+            None
+        } else if cols_end + 4 == payload.len() {
+            let lim = u32::from_be_bytes(
+                payload[cols_end..cols_end + 4]
+                    .try_into()
+                    .map_err(|_| ExecutorRequestError::InvalidPayload)?,
+            );
+            if lim == 0 || lim > 16_384 {
+                return Err(ExecutorRequestError::InvalidPayload);
+            }
+            Some(lim)
+        } else {
+            return Err(ExecutorRequestError::InvalidPayload);
+        };
         if index_id == [0; 16]
-            || (lower.is_none() && upper.is_none())
+            || (lower.is_none() && upper.is_none() && row_limit.is_none())
             || column_count > crate::tuple::MAX_COLUMNS
-            || offset.checked_add(column_count * 16) != Some(payload.len())
         {
             return Err(ExecutorRequestError::InvalidPayload);
         }
         let mut column_ids = Vec::with_capacity(column_count);
-        for chunk in payload[offset..].chunks_exact(16) {
+        for chunk in payload[offset..cols_end].chunks_exact(16) {
             column_ids.push(
                 chunk
                     .try_into()
@@ -545,6 +567,7 @@ impl ScanIndexRangeRequest {
             lower,
             upper,
             column_ids,
+            row_limit,
         })
     }
 }
@@ -2206,12 +2229,13 @@ fn dispatch_executor_request_inner(
         }
         Operation::ScanIndexRange => {
             let decoded = ScanIndexRangeRequest::decode(&request.payload)?;
-            let response = match connection.scan_relation_index_range(
+            let response = match connection.scan_relation_index_range_limited(
                 &decoded.relation,
                 decoded.index_id,
                 decoded.lower,
                 decoded.upper,
                 &decoded.column_ids,
+                decoded.row_limit.map(|v| v as usize),
             )? {
                 ExecutorIndexRangeScan::Unavailable => ScanIndexRangeResponse::Unavailable,
                 ExecutorIndexRangeScan::Rows(rows) => ScanIndexRangeResponse::Rows(rows),
@@ -2617,6 +2641,7 @@ mod cancellation_response_tests {
                 inclusive: false,
             }),
             column_ids: vec![[7; 16]],
+            row_limit: None,
         };
         let encoded = request.encode().unwrap();
         assert_eq!(&encoded[..2], &[0, 1]);
@@ -2720,6 +2745,7 @@ mod cancellation_response_tests {
                     inclusive: true,
                 }),
                 column_ids: vec![[7; 16]],
+                row_limit: None,
             };
             let encoded = request.encode().unwrap();
             assert_eq!(ScanIndexRangeRequest::decode(&encoded).unwrap(), request);

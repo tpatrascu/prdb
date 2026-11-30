@@ -201,16 +201,17 @@ static int valid_range_bound(const prdb_sdk_value_v1 *bound) {
            prdb_sdk_value_validate_v1(bound) == PRDB_SDK_VALUE_VALID;
 }
 
-int32_t prdb_sdk_executor_scan_index_range_v1(
+static int32_t scan_index_range_impl(
     const prdb_host_api_v1 *host, const uint8_t executor_handle[16],
     const uint8_t index_id[16], const prdb_sdk_value_v1 *lower_bound,
     uint8_t lower_inclusive, const prdb_sdk_value_v1 *upper_bound,
-    uint8_t upper_inclusive, const uint8_t *column_ids,
+    uint8_t upper_inclusive, uint32_t row_limit, const uint8_t *column_ids,
     uint16_t column_count, uint8_t *request, uint64_t request_capacity,
     uint8_t *response, uint64_t response_capacity, uint64_t *response_len,
     prdb_sdk_index_range_v1 *range_out, uint32_t range_out_capacity) {
     uint64_t request_len =
-        PRDB_EXECUTOR_SCAN_INDEX_RANGE_REQUEST_HEADER_BYTES + 4;
+        PRDB_EXECUTOR_SCAN_INDEX_RANGE_REQUEST_HEADER_BYTES + 4 +
+        (row_limit != 0 ? 4u : 0u);
     uint64_t offset =
         PRDB_EXECUTOR_SCAN_INDEX_RANGE_REQUEST_HEADER_BYTES + 1;
     uint8_t decoded_request_bound_flags[2] = {0, 0};
@@ -220,7 +221,8 @@ int32_t prdb_sdk_executor_scan_index_range_v1(
         request == NULL || response == NULL || response_len == NULL ||
         range_out == NULL || range_out_capacity < sizeof(*range_out) ||
         lower_inclusive > 1 || upper_inclusive > 1 ||
-        (lower_bound == NULL && upper_bound == NULL) ||
+        (lower_bound == NULL && upper_bound == NULL && row_limit == 0) ||
+        row_limit > 16384u ||
         (column_count != 0 && column_ids == NULL) ||
         column_count > PRDB_SDK_EXECUTOR_MAX_COLUMN_IDS) {
         return PRDB_SDK_EXECUTOR_INVALID_ARGUMENT;
@@ -316,6 +318,13 @@ int32_t prdb_sdk_executor_scan_index_range_v1(
         memcpy(request + offset, column_ids, (size_t)column_count * 16);
         offset += (uint64_t)column_count * 16;
     }
+    if (row_limit != 0) {
+        request[offset] = (uint8_t)(row_limit >> 24);
+        request[offset + 1] = (uint8_t)(row_limit >> 16);
+        request[offset + 2] = (uint8_t)(row_limit >> 8);
+        request[offset + 3] = (uint8_t)row_limit;
+        offset += 4;
+    }
     if (offset != request_len) return PRDB_SDK_EXECUTOR_INVALID_ARGUMENT;
     status = invoke(host, PRDB_SDK_EXECUTOR_OP_SCAN_INDEX_RANGE, request,
                     request_len, response, response_capacity, response_len);
@@ -324,6 +333,154 @@ int32_t prdb_sdk_executor_scan_index_range_v1(
                                           response, *response_len);
     if (status == PRDB_SDK_BATCH_UNAVAILABLE) return PRDB_SDK_EXECUTOR_UNAVAILABLE;
     if (status != PRDB_SDK_BATCH_OK) return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+    return PRDB_SDK_EXECUTOR_OK;
+}
+
+int32_t prdb_sdk_executor_scan_index_range_v1(
+    const prdb_host_api_v1 *host, const uint8_t executor_handle[16],
+    const uint8_t index_id[16], const prdb_sdk_value_v1 *lower_bound,
+    uint8_t lower_inclusive, const prdb_sdk_value_v1 *upper_bound,
+    uint8_t upper_inclusive, const uint8_t *column_ids,
+    uint16_t column_count, uint8_t *request, uint64_t request_capacity,
+    uint8_t *response, uint64_t response_capacity, uint64_t *response_len,
+    prdb_sdk_index_range_v1 *range_out, uint32_t range_out_capacity) {
+    return scan_index_range_impl(
+        host, executor_handle, index_id, lower_bound, lower_inclusive,
+        upper_bound, upper_inclusive, 0, column_ids, column_count, request,
+        request_capacity, response, response_capacity, response_len, range_out,
+        range_out_capacity);
+}
+
+int32_t prdb_sdk_executor_scan_index_ordered_v1(
+    const prdb_host_api_v1 *host, const uint8_t executor_handle[16],
+    const uint8_t index_id[16], const prdb_sdk_value_v1 *lower_bound,
+    uint8_t lower_inclusive, const prdb_sdk_value_v1 *upper_bound,
+    uint8_t upper_inclusive, uint32_t row_limit, const uint8_t *column_ids,
+    uint16_t column_count, uint8_t *request, uint64_t request_capacity,
+    uint8_t *response, uint64_t response_capacity, uint64_t *response_len,
+    prdb_sdk_index_range_v1 *range_out, uint32_t range_out_capacity) {
+    if (row_limit == 0) return PRDB_SDK_EXECUTOR_INVALID_ARGUMENT;
+    return scan_index_range_impl(
+        host, executor_handle, index_id, lower_bound, lower_inclusive,
+        upper_bound, upper_inclusive, row_limit, column_ids, column_count,
+        request, request_capacity, response, response_capacity, response_len,
+        range_out, range_out_capacity);
+}
+
+int32_t prdb_sdk_executor_probe_unique_index_v1(
+    const prdb_host_api_v1 *host, const uint8_t executor_handle[16],
+    const uint8_t index_id[16], const prdb_sdk_value_v1 *values,
+    uint16_t value_count, const uint8_t *column_ids, uint16_t column_count,
+    uint8_t *request, uint64_t request_capacity, uint8_t *response,
+    uint64_t response_capacity, uint64_t *response_len, uint8_t *matched_out,
+    uint8_t row_handle_out[16], prdb_sdk_value_v1 *cells_out,
+    uint32_t cells_capacity, uint32_t *cell_count_out) {
+    uint64_t request_len = 38;
+    uint64_t offset = 38;
+    int32_t status;
+
+    if (executor_handle == NULL || executor_handle[0] != 6 || index_id == NULL ||
+        values == NULL || value_count == 0 ||
+        value_count > PRDB_SDK_EXECUTOR_MAX_COLUMN_IDS ||
+        (column_count != 0 && column_ids == NULL) ||
+        column_count > PRDB_SDK_EXECUTOR_MAX_COLUMN_IDS ||
+        request == NULL || response == NULL || response_len == NULL ||
+        matched_out == NULL || row_handle_out == NULL || cells_out == NULL ||
+        cell_count_out == NULL) {
+        return PRDB_SDK_EXECUTOR_INVALID_ARGUMENT;
+    }
+    *matched_out = 0;
+    *cell_count_out = 0;
+    for (uint16_t i = 0; i < value_count; ++i) {
+        if (!valid_range_bound(&values[i]) || values[i].data_len > UINT32_MAX ||
+            request_len > PRDB_QUERY_MAX_IPC_REQUEST_BYTES - 5 ||
+            values[i].data_len > PRDB_QUERY_MAX_IPC_REQUEST_BYTES - request_len - 5) {
+            return PRDB_SDK_EXECUTOR_INVALID_ARGUMENT;
+        }
+        request_len += 5 + values[i].data_len;
+    }
+    request_len += (uint64_t)column_count * 16;
+    if (request_len > PRDB_QUERY_MAX_IPC_REQUEST_BYTES) {
+        return PRDB_SDK_EXECUTOR_INVALID_ARGUMENT;
+    }
+    if (request_capacity < request_len) {
+        return PRDB_SDK_EXECUTOR_RESPONSE_TOO_SMALL;
+    }
+    prdb_encode_executor_probe_unique_index_request(
+        request, executor_handle, index_id, value_count, column_count);
+    for (uint16_t i = 0; i < value_count; ++i) {
+        uint8_t vh[PRDB_SCALAR_VALUE_RECORD_HEADER_BYTES] = {0};
+        prdb_encode_scalar_value_record(vh, values[i].type_code,
+                                        (uint32_t)values[i].data_len);
+        memcpy(request + offset, vh, sizeof(vh));
+        offset += sizeof(vh);
+        if (values[i].data_len != 0) {
+            memcpy(request + offset, values[i].data, (size_t)values[i].data_len);
+            offset += values[i].data_len;
+        }
+    }
+    if (column_count != 0) {
+        memcpy(request + offset, column_ids, (size_t)column_count * 16);
+        offset += (uint64_t)column_count * 16;
+    }
+    if (offset != request_len) return PRDB_SDK_EXECUTOR_INVALID_ARGUMENT;
+    status = invoke(host, PRDB_SDK_EXECUTOR_OP_PROBE_UNIQUE_INDEX, request,
+                    request_len, response, response_capacity, response_len);
+    if (status != PRDB_SDK_EXECUTOR_OK) return status;
+    if (*response_len < 2 || response[0] != PRDB_PROBE_UNIQUE_INDEX_RESPONSE_VERSION) {
+        return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+    }
+    if (response[1] == 0) {
+        return *response_len == 2 ? PRDB_SDK_EXECUTOR_UNAVAILABLE
+                                  : PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+    }
+    if (response[1] == 1) {
+        return *response_len == 2 ? PRDB_SDK_EXECUTOR_OK
+                                  : PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+    }
+    if (response[1] != 2 || *response_len < 20) {
+        return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+    }
+    uint16_t cell_count = 0;
+    if (!prdb_decode_executor_batch_row_record(
+            response + 2, (size_t)(*response_len - 2), row_handle_out,
+            &cell_count)) {
+        return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+    }
+    if (cell_count > cells_capacity) return PRDB_SDK_EXECUTOR_RESPONSE_TOO_SMALL;
+    uint64_t roff = 20;
+    for (uint16_t c = 0; c < cell_count; ++c) {
+        if (roff >= *response_len) return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+        uint8_t state = response[roff++];
+        prdb_sdk_value_v1 v = {0};
+        v.struct_size = sizeof(v);
+        v.abi_version = PRDB_SDK_VALUE_ABI_V1_VERSION;
+        if (state == 0) {
+            if (*response_len - roff < 5) return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+            uint8_t type_code = response[roff];
+            uint32_t dlen = ((uint32_t)response[roff + 1] << 24) |
+                            ((uint32_t)response[roff + 2] << 16) |
+                            ((uint32_t)response[roff + 3] << 8) |
+                            (uint32_t)response[roff + 4];
+            roff += 5;
+            if (dlen > *response_len - roff) return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+            v.state = PRDB_SDK_VALUE_STATE_VALUE;
+            v.type_code = type_code;
+            v.data = dlen > 0 ? (response + roff) : NULL;
+            v.data_len = dlen;
+            roff += dlen;
+        } else if (state == 1) {
+            v.state = PRDB_SDK_VALUE_STATE_NULL;
+        } else if (state == 2) {
+            v.state = PRDB_SDK_VALUE_STATE_REDACTED;
+        } else {
+            return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+        }
+        cells_out[c] = v;
+    }
+    if (roff != *response_len) return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
+    *matched_out = 1;
+    *cell_count_out = cell_count;
     return PRDB_SDK_EXECUTOR_OK;
 }
 
@@ -420,7 +577,8 @@ int32_t prdb_sdk_executor_scan_index_ranges_v1(
     uint64_t offset = 36;
     int32_t status;
     if (executor_handle == NULL || executor_handle[0] != 6 || index_id == NULL ||
-        probes == NULL || probe_count == 0 || probe_count > PRDB_SDK_BATCH_MAX_ROWS ||
+        probes == NULL || probe_count == 0 ||
+        probe_count > PRDB_SDK_INDEX_RANGES_MAX_PROBES ||
         request == NULL || response == NULL || response_len == NULL ||
         ranges_out == NULL || ranges_out_capacity < sizeof(*ranges_out) ||
         (column_count != 0 && column_ids == NULL) ||
