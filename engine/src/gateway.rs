@@ -603,7 +603,10 @@ fn serve_tcp_client_connection_inner<C: GatewayClientStream, S: Read + Write>(
         max_total_result_bytes,
     } = settings;
     let mut decoder = crate::client_protocol::ClientFrameDecoder::negotiating();
-    let mut input = [0u8; 8192];
+    // Sized well above a single TCP segment so assembling one client-issued
+    // chunk (up to CLIENT_MAX_CHUNK_BYTES) needs far fewer read() syscalls
+    // than an 8KiB buffer would.
+    let mut input = [0u8; 65536];
     let pre_auth_deadline =
         pre_auth_timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
     let mut authenticated = false;
@@ -1100,6 +1103,50 @@ fn new_gateway_auth_failure_limiter(
     .map_err(|_| GatewayRuntimeError::InvalidConfig)
 }
 
+/// Number of attempts and spacing for `connect_to_backend_with_retry`. The
+/// supervisor backend can be briefly unreachable (e.g. still finishing a
+/// restart-time lock handoff) for up to a couple seconds; retrying here for
+/// roughly that long avoids abandoning an already-accepted client over what
+/// is usually just a momentary startup race.
+const BACKEND_CONNECT_RETRY_ATTEMPTS: u32 = 5;
+const BACKEND_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+fn connect_to_backend_with_retry<F>(connector: &F) -> Option<std::os::unix::net::UnixStream>
+where
+    F: Fn() -> io::Result<std::os::unix::net::UnixStream>,
+{
+    for attempt in 1..=BACKEND_CONNECT_RETRY_ATTEMPTS {
+        if let Ok(service) = connector() {
+            return Some(service);
+        }
+        if attempt < BACKEND_CONNECT_RETRY_ATTEMPTS {
+            std::thread::sleep(BACKEND_CONNECT_RETRY_INTERVAL);
+        }
+    }
+    None
+}
+
+/// Closes an already-`accept()`ed client socket without triggering a kernel
+/// RST. Closing a TCP socket while bytes it sent (e.g. its first protocol
+/// frame) are still sitting unread in the receive buffer makes the kernel
+/// send RST instead of a normal FIN, which surfaces to the peer as a
+/// confusing "connection reset by peer" rather than a clean closed
+/// connection. Draining whatever has already arrived, on a short deadline,
+/// avoids that in the common case without risking blocking on a client that
+/// never sends anything.
+fn close_client_without_reset(client: &mut TcpStream) {
+    let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut discard = [0u8; 4096];
+    loop {
+        match client.read(&mut discard) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = client.shutdown(std::net::Shutdown::Both);
+}
+
 fn run_gateway_worker_pool<F>(
     gateway: TcpGatewayListener,
     config: GatewayRuntimeConfig,
@@ -1147,7 +1194,9 @@ where
                         let Ok((mut client, source_ip)) = client else {
                             break;
                         };
-                        let Ok(mut service) = connector() else {
+                        let Some(mut service) = connect_to_backend_with_retry(connector.as_ref())
+                        else {
+                            close_client_without_reset(&mut client);
                             continue;
                         };
                         let _ = serve_tcp_client_connection_with_limits(

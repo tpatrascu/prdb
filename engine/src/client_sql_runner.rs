@@ -62,6 +62,10 @@ pub struct AutocommitTiming {
 /// path across repeated calls. `persistent` holds an authenticated
 /// connection open across calls for the same principal instead of
 /// reconnecting every time; pass `&mut None` to always reconnect.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps submission inputs explicit at the call site"
+)]
 pub fn run_autocommit_sql(
     address: SocketAddr,
     credentials: ClientCredentials,
@@ -89,6 +93,10 @@ pub fn run_autocommit_sql(
 
 /// Same as `run_autocommit_sql`, but also reports a coarse client-side
 /// latency breakdown, for benchmark use.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the autocommit submission inputs"
+)]
 pub fn run_autocommit_sql_with_timing(
     address: SocketAddr,
     mut credentials: ClientCredentials,
@@ -126,15 +134,13 @@ pub fn run_autocommit_sql_with_timing(
         Some(client) => client,
         None => {
             let mut secret_copy = *master_secret;
-            let client =
-                SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
-                    address,
-                    token_id,
-                    &mut secret_copy,
-                    io_timeout,
-                )
-                .map_err(|error| error.to_string())?;
-            client
+            SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
+                address,
+                token_id,
+                &mut secret_copy,
+                io_timeout,
+            )
+            .map_err(|error| error.to_string())?
         }
     };
     timing.connect_and_auth = connect_started.elapsed();
@@ -153,23 +159,35 @@ pub fn run_autocommit_sql_with_timing(
             );
             if was_reused && matches!(upload, Err(ClientSubmitError::Io(_))) {
                 // The held connection went stale (e.g. an idle-timeout close
-                // between calls); drop it and retry once on a fresh one.
+                // between calls, or the server restarting); drop it and
+                // retry once on a fresh one. If the reconnect itself fails
+                // (e.g. the server isn't accepting connections yet), mark
+                // the connection dropped so the caller doesn't write this
+                // now-stale `client` back into `persistent` below -- leaving
+                // it in place would make every subsequent call reuse a
+                // socket already known to be dead.
                 let mut secret_copy = *master_secret;
-                client =
-                    SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
-                        address,
-                        token_id,
-                        &mut secret_copy,
-                        io_timeout,
-                    )
-                    .map_err(|error| error.to_string())?;
-                was_reused = false;
-                upload = client.upload_sql_text_and_seal(
-                    requested_scope,
-                    parameters,
-                    &sql_data,
-                    deadline_ms,
-                );
+                match SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
+                    address,
+                    token_id,
+                    &mut secret_copy,
+                    io_timeout,
+                ) {
+                    Ok(fresh_client) => {
+                        client = fresh_client;
+                        was_reused = false;
+                        upload = client.upload_sql_text_and_seal(
+                            requested_scope,
+                            parameters,
+                            &sql_data,
+                            deadline_ms,
+                        );
+                    }
+                    Err(error) => {
+                        client_dropped = true;
+                        return Err(error.to_string());
+                    }
+                }
             }
             let invocation_id = upload.map_err(|error| error.to_string())?;
             match client.start(invocation_id, receipt) {

@@ -6,10 +6,10 @@ fn main() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod service {
-    use prdb_engine::bootstrap::StorageInstance;
+    use prdb_engine::bootstrap::{BootstrapError, StorageInstance};
     use prdb_engine::executor_launcher::ExecutorLaunchConfig;
     use prdb_engine::linux_sandbox::WorkerResourceLimits;
-    use prdb_engine::spill::{SpillBroker, SpillConfig};
+    use prdb_engine::spill::{SpillBroker, SpillConfig, SpillError};
     use prdb_engine::submission_manifest::{
         ArtifactCompatibilityProfile, VersionedSubmissionMetadataValidator,
     };
@@ -79,6 +79,7 @@ mod service {
         max_processes: Option<u64>,
         prewarm_pool_size: Option<usize>,
         accept_poll_interval_ms: Option<u64>,
+        storage_cache_bytes: Option<u64>,
     }
 
     pub fn main() {
@@ -131,8 +132,46 @@ mod service {
              --analytical-memory-max-bytes N --analytical-max-processes N]\n\
              [--prewarm-pool-size N] (default 4, or $PRDB_PREWARM_POOL_SIZE; maximum 64)\n\
              [--accept-poll-interval-ms N] (default 50)\n\
+             [--storage-cache-bytes N] (default 134217728; redb's own default is\n\
+             1073741824, which can exceed a small instance's entire --memory-max-bytes)\n\
              --runtime-read-only PATH (repeatable)"
         );
+    }
+
+    // A `systemctl --user stop` followed immediately by `start` (as
+    // `run_benchmark.sh update` does) only waits for the previous
+    // supervisor's main PID/cgroup to be killed, not for it to have released
+    // these non-blocking advisory locks -- retry for a few seconds instead of
+    // failing instantly on what is usually just the old process still
+    // tearing down.
+    const STARTUP_LOCK_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+    const STARTUP_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+    fn open_spill_broker_with_retry(config: SpillConfig) -> Result<SpillBroker, SpillError> {
+        let deadline = std::time::Instant::now() + STARTUP_LOCK_RETRY_TIMEOUT;
+        loop {
+            match SpillBroker::open(config.clone()) {
+                Err(SpillError::BrokerAlreadyRunning) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(STARTUP_LOCK_RETRY_INTERVAL);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn open_storage_instance_with_retry(
+        instance_dir: &std::path::Path,
+        cache_size_bytes: usize,
+    ) -> Result<StorageInstance, BootstrapError> {
+        let deadline = std::time::Instant::now() + STARTUP_LOCK_RETRY_TIMEOUT;
+        loop {
+            match StorageInstance::open_with_cache_size(instance_dir, cache_size_bytes) {
+                Err(BootstrapError::InstanceLocked) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(STARTUP_LOCK_RETRY_INTERVAL);
+                }
+                result => return result,
+            }
+        }
     }
 
     fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -141,7 +180,7 @@ mod service {
         // Validate and retain the service broker independently from artifact
         // staging. Worker-channel binding is added in the executor launch path.
         let spill_broker = spill_config
-            .map(SpillBroker::open)
+            .map(open_spill_broker_with_retry)
             .transpose()
             .map_err(|error| format!("secure spill configuration rejected: {error:?}"))?;
         let storage_config = storage_manager_config(&options)?;
@@ -274,7 +313,21 @@ mod service {
         validate_storage_admission_capacity(&staging_limits, &storage_config)?;
         let staging = StagingStore::new(staging_limits, validator)?
             .with_sdk_repository(Arc::clone(&repository));
-        let instance = StorageInstance::open(&instance_dir)?;
+        // redb's own default (1 GiB) is sized for a generic embedded-DB
+        // consumer, not for a long-lived server whose other budgets (see
+        // --memory-max-bytes) are set independently; left unspecified, it
+        // can exceed a small instance's entire memory ceiling before
+        // counting anything else the process needs. 128 MiB is small enough
+        // to be safe under install-user-instance.sh's 512 MiB personal
+        // default and still meaningfully cache hot pages.
+        const DEFAULT_STORAGE_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+        let storage_cache_bytes = positive(
+            options
+                .storage_cache_bytes
+                .unwrap_or(DEFAULT_STORAGE_CACHE_BYTES),
+            "--storage-cache-bytes",
+        )? as usize;
+        let instance = open_storage_instance_with_retry(&instance_dir, storage_cache_bytes)?;
         let runtime = GatewayServiceRuntimeConfig {
             admission: GatewayAdmissionConfig {
                 retention_period_us,
@@ -363,6 +416,16 @@ mod service {
             .map_err(|_| "service socket identity lock poisoned")?
             .take();
         let cleanup_result = remove_owned_service_socket(&socket_path, identity);
+        // Best-effort: a fully drained, uninterrupted shutdown reached this
+        // point with the database handle intact, so record that for the
+        // next startup to skip re-scanning every row and index entry. A
+        // failure here only costs that shortcut next time, not safety --
+        // the following `result?` still surfaces any real shutdown error.
+        if let Ok(instance) = &result
+            && let Err(error) = instance.mark_clean_shutdown()
+        {
+            eprintln!("prdb-supervisor: failed to record clean shutdown: {error}");
+        }
         result?;
         cleanup_result?;
         Ok(())
@@ -536,6 +599,7 @@ mod service {
                 "--accept-poll-interval-ms" => {
                     set!(accept_poll_interval_ms, value.parse::<u64>()?)
                 }
+                "--storage-cache-bytes" => set!(storage_cache_bytes, value.parse::<u64>()?),
                 _ => return Err(format!("unknown option {flag}").into()),
             }
         }

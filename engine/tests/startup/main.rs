@@ -57,6 +57,7 @@ forward_tests!(suite_01 => {
     rejects_index_without_its_catalog_definition -> (),
     rejects_index_without_its_referenced_row -> (),
     rejects_a_locator_whose_version_differs_from_its_row -> (),
+    rejects_a_corrupted_reverse_marker_for_an_otherwise_valid_index_entry -> (),
     rejects_catalog_record_stored_under_a_different_key -> (),
     rejects_a_committed_outcome_beyond_the_commit_frontier -> (),
     initializing_database_is_not_ready_for_normal_startup -> (),

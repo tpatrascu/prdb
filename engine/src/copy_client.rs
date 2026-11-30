@@ -299,8 +299,7 @@ pub fn run_copy(
     let mut row_index: u64 = 0;
     let mut rows = rows.peekable();
     let mut persistent = None;
-    loop {
-        let Some(row) = rows.next() else { break };
+    while let Some(row) = rows.next() {
         if row.len() != column_schema.len() {
             return Err(CopyError::RowShapeMismatch {
                 index: row_index,

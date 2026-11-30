@@ -16,8 +16,8 @@ use crate::ipc::{
 use crate::metadata::{EngineMetadata, Lifecycle};
 use crate::schema::{AUDIT, CATALOG, ENGINE_META, PRINCIPAL_NAMES, SCHEMA_NAMES, create_tables};
 use crate::startup::{
-    StartupError, validate_initializing_records, validate_persisted_records,
-    validate_persisted_records_read_only,
+    StartupError, peek_metadata, validate_initializing_records, validate_persisted_records,
+    validate_persisted_records_or_trust_clean_shutdown, validate_persisted_records_read_only,
 };
 use crate::storage_manager::{StorageManager, StorageManagerConfig, StorageManagerInitError};
 use redb::{
@@ -45,6 +45,7 @@ const REDB_UPGRADE_STAGING_FILE: &str = ".prdb-redb-upgrade.next";
 const LOCK_FILE: &str = ".prdb.lock";
 const MARKER_FILE: &str = ".prdb-bootstrap";
 const SETUP_SOCKET_FILE: &str = ".prdb-setup.sock";
+const CLEAN_SHUTDOWN_FILE: &str = ".prdb-clean-shutdown";
 pub const SDK_REPOSITORY_DIRECTORY: &str = "sdk-libraries";
 const MARKER: &[u8] = b"PRDB-LOCAL-SETUP-1\n";
 const SETUP_IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -910,22 +911,77 @@ impl std::fmt::Display for AuditArchiveError {
 impl std::error::Error for AuditArchiveError {}
 
 impl StorageInstance {
+    /// redb's own `Builder::new()` default -- preserved here so `open()`
+    /// behaves exactly as it did before `open_with_cache_size` existed, for
+    /// every caller that doesn't have a reason to size the cache off its own
+    /// memory ceiling (CLI tools, tests, offline backup/restore).
+    const DEFAULT_CACHE_SIZE_BYTES: usize = 1024 * 1024 * 1024;
+
     /// Open and validate a READY instance while holding its exclusive lock.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, BootstrapError> {
+        Self::open_with_cache_size(directory, Self::DEFAULT_CACHE_SIZE_BYTES)
+    }
+
+    /// Same as [`Self::open`], but with an explicit redb page-cache budget
+    /// instead of redb's hardcoded 1 GiB default. Long-lived servers (the
+    /// supervisor) should size this off their own configured memory ceiling:
+    /// nothing before this method existed ever overrode redb's default, so a
+    /// supervisor configured with a `--memory-max-bytes` below 1 GiB (e.g.
+    /// `install-user-instance.sh`'s 512 MiB personal-instance default) was
+    /// asking redb to reserve more cache than its entire process memory
+    /// budget, well before counting anything else the process needs.
+    pub fn open_with_cache_size(
+        directory: impl AsRef<Path>,
+        cache_size_bytes: usize,
+    ) -> Result<Self, BootstrapError> {
         let directory = directory.as_ref();
         validate_managed_directory(directory, true)?;
         let lock = InstanceLock::acquire(directory)?;
         remove_stale_setup_socket(directory)?;
         validate_managed_directory(directory, true)?;
+        // Single-use: consumed here regardless of outcome, so a crash in
+        // the session this unlocks can't let a stale marker skip
+        // validation again next time (see `mark_clean_shutdown`).
+        let clean_shutdown = take_clean_shutdown_marker(directory);
         let database_path = directory.join(DATABASE_FILE);
         validate_private_file(&database_path)?;
-        let database = Database::open(&database_path).map_err(|_| BootstrapError::Storage)?;
-        validate_persisted_records(&database).map_err(BootstrapError::Startup)?;
+        let database = Database::builder()
+            .set_cache_size(cache_size_bytes)
+            .open(&database_path)
+            .map_err(|_| BootstrapError::Storage)?;
+        validate_persisted_records_or_trust_clean_shutdown(&database, clean_shutdown)
+            .map_err(BootstrapError::Startup)?;
         Ok(Self {
             database: Box::new(database),
             database_path,
             _lock: lock,
         })
+    }
+
+    /// Records that this session's database handle closed after a fully
+    /// drained, uninterrupted shutdown -- not that the data has never had
+    /// a problem, only that nothing was left in-flight when *this* session
+    /// ended. The next `open`/`open_with_cache_size` call treats a marker
+    /// that still matches (same database identity and commit sequence it
+    /// was written for) as proof nothing could have changed since, and
+    /// skips rescanning every row and index entry.
+    ///
+    /// Best-effort by design: callers should log a failure here rather than
+    /// treat it as fatal, since the only consequence of skipping this (or
+    /// of it failing) is a slower, not less correct, next startup -- a
+    /// missing or stale marker always falls back to the full scan.
+    pub fn mark_clean_shutdown(&self) -> Result<(), BootstrapError> {
+        let read = self
+            .database
+            .begin_read()
+            .map_err(|_| BootstrapError::Storage)?;
+        let metadata = peek_metadata(&read).map_err(BootstrapError::Startup)?;
+        drop(read);
+        let directory = self
+            .database_path
+            .parent()
+            .ok_or(BootstrapError::InvalidRequest)?;
+        write_clean_shutdown_marker(directory, &metadata)
     }
 
     pub fn database(&self) -> &Database {
@@ -2391,6 +2447,7 @@ fn validate_managed_directory(
             Some(RESTORE_COPY_FILE) => validate_private_file(&entry.path())?,
             Some(REDB_UPGRADE_STAGING_FILE) => validate_private_file(&entry.path())?,
             Some(SETUP_SOCKET_FILE) => validate_private_socket(&entry.path())?,
+            Some(CLEAN_SHUTDOWN_FILE) => validate_private_file(&entry.path())?,
             _ => return Err(BootstrapError::NotPrivate),
         }
     }
@@ -2561,6 +2618,38 @@ fn validate_marker(directory: &Path) -> Result<(), BootstrapError> {
         return Err(BootstrapError::NotPrivate);
     }
     Ok(())
+}
+
+fn write_clean_shutdown_marker(
+    directory: &Path,
+    metadata: &EngineMetadata,
+) -> Result<(), BootstrapError> {
+    let path = directory.join(CLEAN_SHUTDOWN_FILE);
+    let encoded = metadata.encode().map_err(|_| BootstrapError::Storage)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    file.write_all(&encoded)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Reads and immediately deletes the clean-shutdown marker written by
+/// [`StorageInstance::mark_clean_shutdown`] -- single-use, since a crash
+/// during the session this unlocks must not let a stale marker skip
+/// validation again next time. Returns `None` if the marker is absent,
+/// unreadable, or malformed; any of those fall back to the always-safe
+/// full validation, same as a database that was never marked at all.
+fn take_clean_shutdown_marker(directory: &Path) -> Option<EngineMetadata> {
+    let path = directory.join(CLEAN_SHUTDOWN_FILE);
+    let contents = fs::read(&path).ok();
+    let _ = fs::remove_file(&path);
+    EngineMetadata::decode(&contents?).ok()
 }
 
 fn set_private_file_mode(path: &Path) -> Result<(), BootstrapError> {

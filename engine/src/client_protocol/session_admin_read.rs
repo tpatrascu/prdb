@@ -198,6 +198,19 @@ impl ClientConnectionSession {
                 };
                 self.json_response(request.request_id, payload.into_bytes())
             }
+            ClientAdminCommand::ResolveWorkloadProfileName { name } => {
+                let profile_id = storage
+                    .resolve_workload_profile_by_name_opt(&name)
+                    .map_err(ClientSessionError::IdentityLifecycle)?
+                    .map(|profile| profile.profile_id);
+                let payload = match profile_id {
+                    Some(profile_id) => {
+                        format!("{{\"profile_id\":\"{}\"}}", encode_lower_hex_id(profile_id))
+                    }
+                    None => "{\"profile_id\":null}".to_owned(),
+                };
+                self.json_response(request.request_id, payload.into_bytes())
+            }
             ClientAdminCommand::ListSdkLibrariesPage { page_limit, cursor } => {
                 self.handle_sdk_library_page(staging, request.request_id, page_limit, cursor)
             }

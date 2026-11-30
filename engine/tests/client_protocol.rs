@@ -182,7 +182,7 @@ fn prepare_decoder_enforces_exact_canonical_schema_and_limits() {
     );
     assert_eq!(
         decode_client_prepare(legacy_fields.as_bytes()),
-        Err(ClientControlError::UnknownKey)
+        Err(ClientControlError::InvalidPrepare)
     );
     assert_eq!(prepare.parameter_bytes, 0);
 

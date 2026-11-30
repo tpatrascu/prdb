@@ -571,6 +571,10 @@ pub(super) fn profile_credentials(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps interactive submission inputs explicit"
+)]
 pub(super) fn stream_autocommit_interactive_package(
     address: SocketAddr,
     mut credentials: ClientCredentials,

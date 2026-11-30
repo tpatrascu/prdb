@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(systemctl --user status)",
+      "Read(//sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/**)",
+      "Bash(engine/tools/run_benchmark.sh list *)"
+    ]
+  }
+}

@@ -1067,7 +1067,7 @@ fn packager_compiles_and_atomically_publishes_metadata_without_loading_query() {
         let expected_parameter_hash: [u8; 32] = Sha256::digest(&expected_parameters).into();
         assert_eq!(decoded.parameter_sha256, expected_parameter_hash);
         assert_eq!(decoded.sql_data_bytes, 0);
-        write_server_response(&mut stream, &prepare, br#"{"invocation_id":"01010101010101010101010101010101","artifact_chunk_bytes":131072,"parameter_chunk_bytes":131072,"sql_data_chunk_bytes":131072}"#);
+        write_server_response(&mut stream, &prepare, br#"{"invocation_id":"01010101010101010101010101010101","artifact_chunk_bytes":131072,"parameter_chunk_bytes":131072,"sql_data_chunk_bytes":131072,"copy_rows_chunk_bytes":131072}"#);
         let mut offset = 0usize;
         while offset < expected_artifact.len() {
             let frame = read_client_frame(&mut stream, &mut decoder);
@@ -1264,7 +1264,7 @@ fn packager_compiles_and_atomically_publishes_metadata_without_loading_query() {
         write_server_response(
             &mut stream,
             &prepare,
-            br#"{"invocation_id":"02020202020202020202020202020202","artifact_chunk_bytes":131072,"parameter_chunk_bytes":131072,"sql_data_chunk_bytes":131072}"#,
+            br#"{"invocation_id":"02020202020202020202020202020202","artifact_chunk_bytes":131072,"parameter_chunk_bytes":131072,"sql_data_chunk_bytes":131072,"copy_rows_chunk_bytes":131072}"#,
         );
         for (kind, bytes) in [(4, repository_artifact), (5, repository_parameters)] {
             let mut offset = 0usize;

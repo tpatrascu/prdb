@@ -4,7 +4,9 @@ use prdb_engine::bootstrap::{
 use prdb_engine::catalog::decode_registered_envelope;
 use prdb_engine::credentials::hash_token_secret;
 use prdb_engine::ipc::{IpcFrame, read_frame, write_frame};
-use prdb_engine::schema::{CATALOG, ENGINE_TABLE_NAMES};
+use prdb_engine::index_locator::IndexLocator;
+use prdb_engine::metadata::EngineMetadata;
+use prdb_engine::schema::{CATALOG, ENGINE_META, ENGINE_TABLE_NAMES, INDEXES};
 use prdb_engine::startup::{StartupError, validate_persisted_records};
 use prdb_engine::storage_manager::{StorageManager, StorageManagerConfig, StorageManagerInitError};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -283,6 +285,102 @@ fn ready_storage_instance_can_run_explicit_compaction() {
         .unwrap();
     drop(manager);
     let _ = ready.compact().unwrap();
+}
+
+/// Writes an `INDEXES` entry that no validation pass would ever accept (its
+/// leading 16 bytes don't match any real index ID in the catalog) directly
+/// through the raw `Database` handle, bypassing the normal commit path
+/// entirely -- including the `ENGINE_META` update a real commit would also
+/// make. This simulates exactly what the clean-shutdown marker is trusting
+/// *didn't* happen: a write landing in the file without going through a
+/// commit that would have kept `commit_sequence` moving in lockstep.
+fn insert_unvalidatable_index_entry(database: &Database) {
+    let write = database.begin_write().unwrap();
+    {
+        let mut table = write.open_table(INDEXES).unwrap();
+        let key = vec![0xAB; 33];
+        let locator = IndexLocator {
+            row_id: [0xCD; 16],
+            row_version: 1,
+        }
+        .encode();
+        table.insert(&key[..], &locator[..]).unwrap();
+    }
+    write.commit().unwrap();
+}
+
+#[test]
+fn clean_shutdown_marker_skips_revalidation_on_the_next_open() {
+    let fixture = Fixture::new();
+    let mut bootstrap = initialize(&fixture.0, "clean_shutdown_admin", expiry()).unwrap();
+    let mut secret = bootstrap.take_secret().unwrap();
+    secret.zeroize();
+    let ready = bootstrap.acknowledge().unwrap();
+
+    ready
+        .mark_clean_shutdown()
+        .expect("a freshly-validated Ready instance must be markable");
+    let marker_path = fixture.0.join(".prdb-clean-shutdown");
+    assert!(marker_path.exists(), "marker must be written");
+
+    // Corrupt the file in a way `validate_persisted_records` would reject,
+    // without touching `ENGINE_META` -- i.e. without moving commit_sequence
+    // away from what the marker just recorded.
+    insert_unvalidatable_index_entry(ready.database());
+    drop(ready);
+
+    assert!(
+        StorageInstance::open(&fixture.0).is_ok(),
+        "a matching clean-shutdown marker must skip re-validation, even \
+         though the underlying data is now invalid"
+    );
+    assert!(
+        !marker_path.exists(),
+        "the marker must be consumed (deleted) by the open that read it"
+    );
+}
+
+#[test]
+fn stale_clean_shutdown_marker_falls_back_to_full_validation() {
+    let fixture = Fixture::new();
+    let mut bootstrap = initialize(&fixture.0, "stale_marker_admin", expiry()).unwrap();
+    let mut secret = bootstrap.take_secret().unwrap();
+    secret.zeroize();
+    let ready = bootstrap.acknowledge().unwrap();
+
+    ready
+        .mark_clean_shutdown()
+        .expect("a freshly-validated Ready instance must be markable");
+    let marker_path = fixture.0.join(".prdb-clean-shutdown");
+    assert!(marker_path.exists(), "marker must be written");
+
+    // This time, advance commit_sequence past what the marker recorded in
+    // the same write as the corruption -- simulating a real commit having
+    // landed since the marker was written. The marker on disk is now
+    // stale: it no longer matches the image's current metadata.
+    {
+        let write = ready.database().begin_write().unwrap();
+        {
+            let mut meta = write.open_table(ENGINE_META).unwrap();
+            let current = meta.get(&b"format"[..]).unwrap().unwrap().value().to_vec();
+            let mut metadata = EngineMetadata::decode(&current).unwrap();
+            metadata.commit_sequence += 1;
+            meta.insert(&b"format"[..], &metadata.encode().unwrap()[..])
+                .unwrap();
+        }
+        write.commit().unwrap();
+    }
+    insert_unvalidatable_index_entry(ready.database());
+    drop(ready);
+
+    assert!(
+        StorageInstance::open(&fixture.0).is_err(),
+        "a stale clean-shutdown marker must not suppress full validation"
+    );
+    assert!(
+        !marker_path.exists(),
+        "a stale marker must still be consumed (deleted), not left for a later open to reuse"
+    );
 }
 
 #[test]

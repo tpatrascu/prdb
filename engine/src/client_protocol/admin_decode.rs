@@ -46,6 +46,9 @@ pub fn decode_client_admin_read(payload: &[u8]) -> Result<ClientAdminRead, Clien
             name,
             is_cell,
         }),
+        ClientAdminCommand::ResolveWorkloadProfileName { name } => {
+            Ok(ClientAdminRead::ResolveWorkloadProfileName { name })
+        }
         ClientAdminCommand::ListSdkLibraries => Ok(ClientAdminRead::ListSdkLibraries),
         ClientAdminCommand::ListSdkLibrariesPage { page_limit, cursor } => {
             Ok(ClientAdminRead::ListSdkLibrariesPage { page_limit, cursor })
@@ -531,6 +534,19 @@ pub fn decode_client_admin_command(
                 name,
                 is_cell,
             })
+        }
+        Some("read")
+            if version == Some(1) && operation.as_deref() == Some("workload_profiles.resolve") =>
+        {
+            if operation_id.is_some() || seen.len() != 4 {
+                return Err(ClientControlError::UnknownKey);
+            }
+            let mut args = arguments.ok_or(ClientControlError::MissingKey)?;
+            let name = args.remove("name").ok_or(ClientControlError::MissingKey)?;
+            if !args.is_empty() {
+                return Err(ClientControlError::UnknownKey);
+            }
+            Ok(ClientAdminCommand::ResolveWorkloadProfileName { name })
         }
         Some("read")
             if version == Some(1) && operation.as_deref() == Some("sdk_libraries.list") =>

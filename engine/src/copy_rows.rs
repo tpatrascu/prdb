@@ -7,8 +7,8 @@
 //! the exact same `stage_insert` pipeline as INSERT rows once decoded, so
 //! there is no reason for a second tag/scalar encoding to exist.
 use crate::executor_ipc::{
-    ExecutorRequestError, append_scalar_value_record, decode_mutation_cell_tag,
-    decode_scalar_value_record, encode_scalar_value,
+    ExecutorRequestError, decode_mutation_cell_tag, decode_scalar_value_record,
+    encode_scalar_value_into,
 };
 use crate::query_abi as generated;
 use crate::transaction::InsertInput;
@@ -44,6 +44,26 @@ impl From<ExecutorRequestError> for CopyRowsError {
     }
 }
 
+/// Rough per-cell *wire record* byte estimate (mutation-cell tag + scalar
+/// value record header + payload) used only to pre-size the output buffer
+/// (see `encode_copy_rows_payload`) and avoid repeated reallocation while
+/// encoding a large chunk; it does not need to be exact, only in the right
+/// order of magnitude. Variable-length types get a conservative flat guess
+/// since their real length isn't known until encoding.
+fn estimated_cell_record_bytes(scalar_type: &ScalarType) -> usize {
+    const FIXED_OVERHEAD: usize = 1 + 5; // mutation cell tag + scalar value record header
+    FIXED_OVERHEAD
+        + match scalar_type {
+            ScalarType::Boolean => 1,
+            ScalarType::SmallInt => 2,
+            ScalarType::Integer => 4,
+            ScalarType::BigInt | ScalarType::Date | ScalarType::TimestampTz => 8,
+            ScalarType::Decimal { .. } => 16,
+            ScalarType::Uuid => 16,
+            ScalarType::Text | ScalarType::Varchar { .. } | ScalarType::Bytea => 24,
+        }
+}
+
 fn scalar_type_code(scalar_type: &ScalarType) -> u8 {
     match scalar_type {
         ScalarType::Boolean => 1,
@@ -72,7 +92,20 @@ pub fn encode_copy_rows_payload<'a>(
         return Err(CopyRowsError::InvalidPayload);
     }
     let column_count = u16::try_from(columns.len()).map_err(|_| CopyRowsError::InvalidPayload)?;
-    let mut payload = Vec::with_capacity(HEADER_LEN + columns.len());
+    // Lower-bound row count (exact for the slice-backed iterators every
+    // caller passes) times a per-row byte estimate, so the buffer doesn't
+    // have to reallocate+copy itself repeatedly while growing to its final
+    // (often multi-megabyte) size. An inexact estimate is fine; `Vec` still
+    // grows correctly if it undershoots.
+    let row_count_hint = rows.size_hint().0;
+    let row_byte_estimate: usize = columns
+        .iter()
+        .map(|column| estimated_cell_record_bytes(&column.scalar_type))
+        .sum::<usize>()
+        + ROW_LENGTH_PREFIX_BYTES;
+    let mut payload = Vec::with_capacity(
+        HEADER_LEN + columns.len() + row_count_hint.saturating_mul(row_byte_estimate),
+    );
     payload.extend_from_slice(COPY_ROWS_MAGIC);
     payload.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
     payload.extend_from_slice(&column_count.to_be_bytes());
@@ -95,8 +128,7 @@ pub fn encode_copy_rows_payload<'a>(
                 }
                 InsertInput::Value(Some(value)) => {
                     payload.extend_from_slice(&generated::encode_mutation_cell_tag_record(0));
-                    let (type_code, bytes) = encode_scalar_value(value)?;
-                    append_scalar_value_record(&mut payload, type_code, &bytes)?;
+                    encode_scalar_value_into(&mut payload, value)?;
                 }
             }
         }

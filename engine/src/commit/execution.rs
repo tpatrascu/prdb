@@ -160,6 +160,10 @@ pub(super) fn commit_storage_changes_with_index_ddl(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "commit validation options are intentionally explicit"
+)]
 pub(super) fn commit_storage_changes_inner_with_admin_credential_check(
     database: &Database,
     request: CommitRequest<'_>,
@@ -186,6 +190,10 @@ pub(super) fn commit_storage_changes_inner_with_admin_credential_check(
     result
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "commit validation options are intentionally explicit"
+)]
 pub(super) fn commit_storage_changes_inner_unchecked(
     database: &Database,
     request: CommitRequest<'_>,

@@ -18,7 +18,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 impl SubmissionClient {
@@ -611,6 +611,8 @@ impl SubmissionClient {
         {
             return Err(ClientSubmitError::InvalidPackage);
         }
+        let timed = crate::copy_timing::enabled();
+        let prepare_t0 = Instant::now();
         let empty_sha256: [u8; 32] = Sha256::digest([]).into();
         let sql_data_hash: [u8; 32] = Sha256::digest(sql_data).into();
         let copy_rows_hash: [u8; 32] = Sha256::digest(copy_rows).into();
@@ -625,6 +627,7 @@ impl SubmissionClient {
             encode_base64(requested_scope),
         );
         let response = self.exchange(3, prepare.into_bytes())?;
+        let prepare_us = prepare_t0.elapsed().as_micros();
         let fields = parse_flat_response(&response.payload)?;
         let invocation_id = fields
             .get("invocation_id")
@@ -652,12 +655,15 @@ impl SubmissionClient {
             return Err(ClientSubmitError::InvalidResponse);
         }
 
+        let sql_upload_t0 = Instant::now();
         self.upload_chunks(
             crate::client_protocol::CLIENT_SQL_DATA_CHUNK_KIND,
             invocation_id,
             sql_data,
             sql_data_chunk_bytes,
         )?;
+        let sql_upload_us = sql_upload_t0.elapsed().as_micros();
+        let rows_upload_t0 = Instant::now();
         if !copy_rows.is_empty() {
             self.upload_chunks(
                 crate::client_protocol::CLIENT_COPY_ROWS_CHUNK_KIND,
@@ -666,11 +672,20 @@ impl SubmissionClient {
                 copy_rows_chunk_bytes,
             )?;
         }
+        let rows_upload_us = rows_upload_t0.elapsed().as_micros();
+        let seal_t0 = Instant::now();
         let seal_payload = format!("{{\"invocation_id\":\"{}\"}}", lower_hex(&invocation_id));
         let sealed = self.exchange(6, seal_payload.into_bytes())?;
         let fields = parse_flat_response(&sealed.payload)?;
         if fields.len() != 1 || take_string(&fields, "state").as_deref() != Some("prepared") {
             return Err(ClientSubmitError::InvalidResponse);
+        }
+        if timed {
+            let seal_us = seal_t0.elapsed().as_micros();
+            eprintln!(
+                "copy_upload id={} prepare_us={prepare_us} sql_upload_us={sql_upload_us} rows_upload_us={rows_upload_us} seal_us={seal_us}",
+                lower_hex(&invocation_id),
+            );
         }
         Ok(invocation_id)
     }

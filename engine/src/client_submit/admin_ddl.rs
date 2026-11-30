@@ -144,15 +144,58 @@ impl AdminClient {
         &mut self,
         schema_name: &str,
         table_name: &str,
-    ) -> Result<AdminOperationResult, ClientSubmitError> {
+    ) -> Result<[u8; 16], ClientSubmitError> {
         validate_admin_name(schema_name)?;
         validate_admin_name(table_name)?;
-        self.execute_admin_operation(
-            "statistics.refresh_table",
-            format!("{{\"schema_name\":\"{schema_name}\",\"table_name\":\"{table_name}\"}}"),
-            Some("table_id"),
-        )
-        .map(|(result, _)| result)
+        // This is a derived-maintenance write, not a catalog commit. Its
+        // START response deliberately has no commit_sequence, so the normal
+        // DDL response decoder would report a committed refresh as uncertain.
+        let prepared = self.transport.exchange(
+            10,
+            format!(
+                "{{\"phase\":\"prepare\",\"operation_version\":1,\"operation\":\"statistics.refresh_table\",\"arguments\":{{\"schema_name\":\"{schema_name}\",\"table_name\":\"{table_name}\"}}}}"
+            )
+            .into_bytes(),
+        )?;
+        let fields = parse_flat_response(&prepared.payload)?;
+        let operation_id = response_id(&fields, "operation_id")?;
+        if fields.len() != 2 || take_string(&fields, "state").as_deref() != Some("prepared") {
+            return Err(ClientSubmitError::InvalidResponse);
+        }
+        let started = match self.transport.exchange(
+            10,
+            format!(
+                "{{\"phase\":\"start\",\"operation_id\":\"{}\"}}",
+                lower_hex(&operation_id)
+            )
+            .into_bytes(),
+        ) {
+            Ok(response) => response,
+            Err(ClientSubmitError::ServerRejected(message)) => {
+                return Err(ClientSubmitError::AdministrativeOperationRejected {
+                    operation_id,
+                    message,
+                });
+            }
+            Err(_) => {
+                return Err(ClientSubmitError::AdministrativeOutcomeUncertain(
+                    operation_id,
+                ));
+            }
+        };
+        let fields = parse_flat_response(&started.payload)
+            .map_err(|_| ClientSubmitError::AdministrativeOutcomeUncertain(operation_id))?;
+        let table_id = response_id(&fields, "table_id")
+            .map_err(|_| ClientSubmitError::AdministrativeOutcomeUncertain(operation_id))?;
+        if fields.len() != 3
+            || response_id(&fields, "operation_id").ok() != Some(operation_id)
+            || take_string(&fields, "outcome").as_deref() != Some("committed")
+        {
+            return Err(ClientSubmitError::AdministrativeOutcomeUncertain(
+                operation_id,
+            ));
+        }
+        Ok(table_id)
     }
 
     /// Create a table with typed columns. The result preserves the server's

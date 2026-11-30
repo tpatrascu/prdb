@@ -326,6 +326,15 @@ $(SDK_PIC_OBJECT_DIR)/%.o: engine/sdk/%.c $(wildcard $(INCLUDE_DIR)/*.h) | $(SDK
 
 $(SDK_SQL_SHARED_LIBRARY): $(SDK_PIC_OBJECTS) $(SDK_EXTRA_SHARED_OBJECTS) | $(SDK_RELEASE_DIR)
 	env -u NIX_LDFLAGS NIX_DONT_SET_RPATH=1 $(SHARED_LINKER) -shared -Wl,--no-eh-frame-hdr,-z,noexecstack,-z,defs,--hash-style=both,-soname,$(SDK_SQL_SONAME) $(SDK_PIC_OBJECTS) $(SDK_EXTRA_SHARED_OBJECTS) -o "$@"
+	# `-u NIX_LDFLAGS NIX_DONT_SET_RPATH=1` suppresses rpath injection from the
+	# plain NIX_LDFLAGS env var, but modern nixpkgs cc-wrappers source their
+	# default glibc/libgcc rpath from a target-mangled var instead (e.g.
+	# NIX_LDFLAGS_x86_64_unknown_linux_gnu, populated from the wrapper's own
+	# nix-support/cc-ldflags) which that technique can't reach. Strip
+	# whatever rpath/runpath ended up embedded regardless of its source, same
+	# as the release binaries already get below -- the release metadata step
+	# asserts there is none.
+	if patchelf --print-rpath "$@" | grep -q .; then patchelf --remove-rpath "$@"; fi
 
 $(SDK_RELEASE_DIR):
 	mkdir -p "$@"

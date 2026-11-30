@@ -38,6 +38,16 @@ pub(super) struct ResolvedRelationHandleState {
     pub(super) schema_name: String,
     pub(super) relation_name: String,
     pub(super) relation_id: [u8; 16],
+    /// Cache of the last successful `revalidate_relation_handle` resolution,
+    /// keyed by the principal it was resolved under. Safe to reuse for the
+    /// rest of this invocation: every lookup re-resolves the same qualified
+    /// name against the same pinned catalog snapshot, which is immutable for
+    /// the invocation's lifetime, so the result cannot change unless the
+    /// acting principal does (RUNAS). Without this, a bulk insert/update/
+    /// delete that revalidates its target handle once per row pays the full
+    /// role-closure + grant-catalog + schema/relation resolution cost (observed
+    /// multiple milliseconds) on every single row.
+    pub(super) revalidated: Option<([u8; 16], AuthorizedRelationDescription)>,
 }
 
 #[derive(Clone)]
@@ -129,6 +139,7 @@ impl ExecutorMetadataConnection<'_, '_> {
                 schema_name: schema_name.to_owned(),
                 relation_name: relation_name.to_owned(),
                 relation_id: description.relation_id,
+                revalidated: Some((self.transaction.principal_id, description.clone())),
             },
         );
         Ok(Some((handle, description)))
@@ -153,21 +164,33 @@ impl ExecutorMetadataConnection<'_, '_> {
 
     /// Re-resolve the saved qualified name against this connection's pinned
     /// catalog before returning its description. The handle is not authority.
+    /// Cached per acting principal for the rest of the invocation (see
+    /// `ResolvedRelationHandleState::revalidated`) since the pinned catalog
+    /// snapshot this re-resolves against cannot change mid-invocation.
     pub fn revalidate_relation_handle(
         &mut self,
         handle: &ResolvedRelationHandle,
     ) -> Result<AuthorizedRelationDescription, TransactionError> {
+        let principal_id = self.transaction.principal_id;
         let state = self
             .handles
             .get(&handle.token)
             .cloned()
             .ok_or(TransactionError::InvalidMetadataRequest)?;
+        if let Some((cached_principal, cached_description)) = &state.revalidated
+            && *cached_principal == principal_id
+        {
+            return Ok(cached_description.clone());
+        }
         let description = self
             .transaction
             .resolve_catalog_authorized_relation(&state.schema_name, &state.relation_name)?
             .ok_or(TransactionError::InvalidMetadataRequest)?;
         if description.relation_id != state.relation_id || description.name != state.relation_name {
             return Err(TransactionError::InvalidMetadataRequest);
+        }
+        if let Some(state) = self.handles.get_mut(&handle.token) {
+            state.revalidated = Some((principal_id, description.clone()));
         }
         Ok(description)
     }

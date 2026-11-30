@@ -117,6 +117,50 @@ pub fn validate_persisted_records(
     validate_persisted_records_for_lifecycle(database, Lifecycle::Ready)
 }
 
+/// Same as [`validate_persisted_records`], but trusts `clean_shutdown` --
+/// the exact metadata [`crate::bootstrap::StorageInstance::mark_clean_shutdown`]
+/// recorded at the end of a prior session -- to skip rescanning every row
+/// and index entry when it matches this image's *current* metadata
+/// exactly. A session that drains and closes without interruption leaves
+/// nothing a crash could have left half-written, so an exact match proves
+/// nothing has changed since that prior session's close; any mismatch (a
+/// different image, a commit since the marker was written, a missing or
+/// malformed marker) falls back to the full scan, exactly as if no marker
+/// had been found at all.
+pub fn validate_persisted_records_or_trust_clean_shutdown(
+    database: &Database,
+    clean_shutdown: Option<EngineMetadata>,
+) -> Result<StorageHealthReport, StartupError> {
+    if let Some(expected) = clean_shutdown {
+        let read = database.begin_read().map_err(storage_error)?;
+        let metadata = read_metadata(&read)?;
+        drop(read);
+        if metadata == expected
+            && metadata.lifecycle == Lifecycle::Ready
+            && metadata.supports_current_formats()
+        {
+            return Ok(StorageHealthReport {
+                metadata,
+                catalog_records: 0,
+                rows: 0,
+                index_entries: 0,
+                outcomes: 0,
+                audit_events: 0,
+            });
+        }
+    }
+    validate_persisted_records(database)
+}
+
+/// Reads the current `ENGINE_META` record without running any of
+/// [`validate_persisted_records`]'s other checks. Used by
+/// [`crate::bootstrap::StorageInstance::mark_clean_shutdown`] to capture
+/// exactly the identity a clean-shutdown marker should be compared against
+/// the next time this instance opens.
+pub fn peek_metadata(read: &ReadTransaction) -> Result<EngineMetadata, StartupError> {
+    read_metadata(read)
+}
+
 /// Validate a READY image without rebuilding derived lookup tables or writing
 /// to the redb file. This is used by offline backup verification.
 pub fn validate_persisted_records_read_only(

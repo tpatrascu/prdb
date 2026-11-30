@@ -335,8 +335,7 @@ impl ProbeUniqueIndexRequest {
         )
         .to_vec();
         for value in &self.values {
-            let (type_code, bytes) = encode_scalar_value(value)?;
-            append_scalar_value_record(&mut payload, type_code, &bytes)?;
+            encode_scalar_value_into(&mut payload, value)?;
         }
         for column_id in &self.column_ids {
             payload.extend_from_slice(column_id);
@@ -449,8 +448,7 @@ impl ScanIndexRangeRequest {
                 &generated::encode_executor_scan_index_range_bound_flag_record(flag),
             );
             if let Some(bound) = bound {
-                let (type_code, bytes) = encode_scalar_value(&bound.value)?;
-                append_scalar_value_record(&mut payload, type_code, &bytes)?;
+                encode_scalar_value_into(&mut payload, &bound.value)?;
             }
         }
         payload.extend_from_slice(
@@ -604,8 +602,7 @@ impl ScanIndexPrefixRequest {
         payload.extend_from_slice(&self.index_id);
         payload.push(self.values.len() as u8);
         for value in &self.values {
-            let (type_code, bytes) = encode_scalar_value(value)?;
-            append_scalar_value_record(&mut payload, type_code, &bytes)?;
+            encode_scalar_value_into(&mut payload, value)?;
         }
         let column_count = u16::try_from(self.column_ids.len())
             .map_err(|_| ExecutorRequestError::InvalidPayload)?;
@@ -714,8 +711,7 @@ impl ScanIndexRangesRequest {
         for probe in &self.probes {
             payload.push(probe.values.len() as u8);
             for value in &probe.values {
-                let (type_code, bytes) = encode_scalar_value(value)?;
-                append_scalar_value_record(&mut payload, type_code, &bytes)?;
+                encode_scalar_value_into(&mut payload, value)?;
             }
         }
         payload.extend_from_slice(&(self.column_ids.len() as u16).to_be_bytes());
@@ -1291,8 +1287,7 @@ impl StageInsertRequest {
                 }
                 InsertInput::Value(Some(value)) => {
                     payload.extend_from_slice(&generated::encode_mutation_cell_tag_record(0));
-                    let (type_code, bytes) = encode_scalar_value(value)?;
-                    append_scalar_value_record(&mut payload, type_code, &bytes)?;
+                    encode_scalar_value_into(&mut payload, value)?;
                 }
             }
             ensure_response_size(&payload)?;
@@ -1659,8 +1654,7 @@ fn encode_mutation_value(
         None => payload.extend_from_slice(&generated::encode_mutation_cell_tag_record(1)),
         Some(value) => {
             payload.extend_from_slice(&generated::encode_mutation_cell_tag_record(0));
-            let (type_code, bytes) = encode_scalar_value(value)?;
-            append_scalar_value_record(payload, type_code, &bytes)?;
+            encode_scalar_value_into(payload, value)?;
         }
     }
     ensure_response_size(payload)
@@ -1879,30 +1873,38 @@ fn encode_sanitized_cell(
         }
         SanitizedCell::Value(value) => {
             payload.extend_from_slice(&generated::encode_sanitized_cell_tag_record(0));
-            let (type_code, bytes) = encode_scalar_value(value)?;
-            append_scalar_value_record(payload, type_code, &bytes)?;
+            encode_scalar_value_into(payload, value)?;
         }
     }
     ensure_batch_size(payload, max_bytes)
 }
 
-pub(crate) fn encode_scalar_value(
+/// Encode and append one scalar value's wire record directly into `payload`,
+/// without the intermediate heap-allocated `Vec<u8>` a tuple-returning
+/// encoder would need for every value (including fixed-width integers, via
+/// `to_be_bytes().to_vec()`) only to have it immediately copied again into
+/// `payload`. Used by both one-row and bulk/COPY encoding.
+pub(crate) fn encode_scalar_value_into(
+    payload: &mut Vec<u8>,
     value: &ScalarValue,
-) -> Result<(u8, Vec<u8>), ExecutorRequestError> {
-    let encoded = match value {
-        ScalarValue::Boolean(value) => (1, vec![u8::from(*value)]),
-        ScalarValue::SmallInt(value) => (2, value.to_be_bytes().to_vec()),
-        ScalarValue::Integer(value) => (3, value.to_be_bytes().to_vec()),
-        ScalarValue::BigInt(value) => (4, value.to_be_bytes().to_vec()),
-        ScalarValue::Decimal(value) => (5, value.to_be_bytes().to_vec()),
-        ScalarValue::Text(value) => (6, value.as_bytes().to_vec()),
-        ScalarValue::Varchar(value) => (7, value.as_bytes().to_vec()),
-        ScalarValue::Bytea(value) => (8, value.clone()),
-        ScalarValue::Uuid(value) => (9, value.to_vec()),
-        ScalarValue::Date(value) => (10, value.to_be_bytes().to_vec()),
-        ScalarValue::TimestampTz(value) => (11, value.to_be_bytes().to_vec()),
-    };
-    Ok(encoded)
+) -> Result<(), ExecutorRequestError> {
+    match value {
+        ScalarValue::Boolean(value) => append_scalar_value_record(payload, 1, &[u8::from(*value)]),
+        ScalarValue::SmallInt(value) => {
+            append_scalar_value_record(payload, 2, &value.to_be_bytes())
+        }
+        ScalarValue::Integer(value) => append_scalar_value_record(payload, 3, &value.to_be_bytes()),
+        ScalarValue::BigInt(value) => append_scalar_value_record(payload, 4, &value.to_be_bytes()),
+        ScalarValue::Decimal(value) => append_scalar_value_record(payload, 5, &value.to_be_bytes()),
+        ScalarValue::Text(value) => append_scalar_value_record(payload, 6, value.as_bytes()),
+        ScalarValue::Varchar(value) => append_scalar_value_record(payload, 7, value.as_bytes()),
+        ScalarValue::Bytea(value) => append_scalar_value_record(payload, 8, value),
+        ScalarValue::Uuid(value) => append_scalar_value_record(payload, 9, value),
+        ScalarValue::Date(value) => append_scalar_value_record(payload, 10, &value.to_be_bytes()),
+        ScalarValue::TimestampTz(value) => {
+            append_scalar_value_record(payload, 11, &value.to_be_bytes())
+        }
+    }
 }
 
 pub(crate) fn append_scalar_value_record(
@@ -2315,7 +2317,10 @@ fn dispatch_executor_request_inner(
         }
         Operation::StageInserts => {
             let decoded = StageInsertsRequest::decode(&request.payload)?;
-            let mut handles = Vec::with_capacity(decoded.rows.len());
+            let row_count = decoded.rows.len();
+            let mut handles = Vec::with_capacity(row_count);
+            let timed = crate::copy_timing::enabled();
+            let stage_chunk_t0 = timed.then(std::time::Instant::now);
             for row in decoded.rows {
                 match connection.stage_insert(&row.relation, &row.values) {
                     Ok(handle) => handles.push(handle),
@@ -2324,6 +2329,12 @@ fn dispatch_executor_request_inner(
                         return Err(error.into());
                     }
                 }
+            }
+            if let Some(t0) = stage_chunk_t0 {
+                eprintln!(
+                    "copy_stage_chunk rows={row_count} stage_us={}",
+                    t0.elapsed().as_micros()
+                );
             }
             StageInsertsResponse { handles }.encode()?
         }

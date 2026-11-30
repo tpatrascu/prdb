@@ -217,7 +217,8 @@ def trial(root, output, size, batch, loaders, runtime, artifacts, hashes):
             result["infrastructure_error"] = str(exc)
         finally:
             cleanup = subprocess.run([
-                "bash", "contrib/remove-user-instance.sh", "--name", name, "--keep-data", "--yes",
+                "bash", "contrib/remove-user-instance.sh", "--name", name,
+                "--state-dir", str(state), "--keep-data", "--yes",
             ], cwd=REPO, stdout=log, stderr=log)
             if cleanup.returncode:
                 result["cleanup_failed"] = True

@@ -239,6 +239,102 @@ fn parse_run_test_args() -> Result<RunTestConfig, String> {
     Ok(cfg)
 }
 
+/// Configuration for `prdb-bench wait-ready`: poll a gateway address until it
+/// can authenticate a connection, which only succeeds once its backend
+/// (the supervisor, reached over a Unix socket) is actually reachable --
+/// unlike a bare TCP connect, which the gateway accepts immediately
+/// regardless of backend state.
+struct WaitReadyConfig {
+    address: String,
+    admin_credentials: PathBuf,
+    timeout_secs: u64,
+}
+
+impl Default for WaitReadyConfig {
+    fn default() -> Self {
+        Self {
+            address: "127.0.0.1:15432".to_owned(),
+            admin_credentials: PathBuf::new(),
+            timeout_secs: 30,
+        }
+    }
+}
+
+fn print_wait_ready_help() {
+    println!(
+        "prdb-bench wait-ready [options]\n\
+         --address IP:PORT             Gateway address (default 127.0.0.1:15432)\n\
+         --admin-credentials PATH      Admin credentials file (required)\n\
+         --timeout-secs N              Give up after this many seconds (default 30)"
+    );
+}
+
+fn parse_wait_ready_args() -> Result<WaitReadyConfig, String> {
+    let mut cfg = WaitReadyConfig::default();
+    let mut args = env::args().skip(2);
+    while let Some(flag) = args.next() {
+        if flag == "--help" || flag == "-h" {
+            print_wait_ready_help();
+            std::process::exit(0);
+        }
+        let val = args
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag.as_str() {
+            "--address" => cfg.address = val,
+            "--admin-credentials" => cfg.admin_credentials = PathBuf::from(val),
+            "--timeout-secs" => {
+                cfg.timeout_secs = val.parse().map_err(|_| "invalid --timeout-secs")?;
+            }
+            other => return Err(format!("unknown option: {other}")),
+        }
+    }
+    if cfg.admin_credentials.as_os_str().is_empty() {
+        return Err("--admin-credentials is required".to_owned());
+    }
+    Ok(cfg)
+}
+
+/// Poll until the gateway accepts a connection and authenticates it against
+/// its backend. Authentication only completes once the gateway has already
+/// dialed the supervisor's Unix socket successfully (see
+/// `run_gateway_worker_pool` in `gateway.rs`), so a successful auth round
+/// trip proves the whole TCP-gateway-supervisor chain is live, not just that
+/// the TCP port is open. `run_benchmark.sh` calls this right after
+/// restarting an instance, since `systemctl --user is-active` only means the
+/// process was exec'd, not that it can serve a query yet.
+fn run_wait_ready() -> Result<(), String> {
+    use prdb_engine::client_credentials::read_client_credentials;
+    use prdb_engine::client_submit::AdminClient;
+
+    let cfg = parse_wait_ready_args()?;
+    let address: std::net::SocketAddr = cfg
+        .address
+        .parse()
+        .map_err(|e| format!("invalid --address {}: {e}", cfg.address))?;
+    let deadline = Instant::now() + Duration::from_secs(cfg.timeout_secs);
+    loop {
+        let mut creds = read_client_credentials(&cfg.admin_credentials)
+            .map_err(|e| format!("failed to read admin credentials: {e}"))?;
+        match AdminClient::connect_authenticated_with_timeout(
+            address,
+            creds.token_id,
+            &mut creds.token_secret,
+            Duration::from_secs(5),
+        ) {
+            Ok(_admin) => return Ok(()),
+            Err(e) if Instant::now() >= deadline => {
+                return Err(format!(
+                    "instance at {address} did not become ready within {}s (last error: {e})",
+                    cfg.timeout_secs
+                ));
+            }
+            Err(_) => {}
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// `provision` writes the `--size-gb`/`--oltp-threads` it actually used to
 /// size the loaded dataset into `run-dir/provision.meta`. `run-test` must
 /// read this back rather than trust its own flags, since the warehouse count
@@ -342,10 +438,24 @@ fn run_admin_sql(cfg: &ProvisionConfig, logger: &QueryLogger, sql: &str) -> Resu
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Run an admin SQL statement that has no idempotent form (unlike the
+/// `CREATE ... IF NOT EXISTS`/`CREATE OR REPLACE ...` statements used
+/// elsewhere in provisioning) but whose only failure mode in practice is
+/// "already applied by a prior `provision` attempt against this --run-dir"
+/// -- GRANT has no conditional SQL syntax, and re-granting an
+/// already-granted privilege is rejected outright. Treat failure as a
+/// warning rather than aborting the whole provisioning run.
+fn run_admin_sql_idempotent(cfg: &ProvisionConfig, logger: &QueryLogger, sql: &str) {
+    if let Err(error) = run_admin_sql(cfg, logger, sql) {
+        println!("prdb-bench: {sql} failed (assuming already applied from a prior run): {error}");
+    }
+}
+
 fn create_bench_users_and_credentials(
     cfg: &ProvisionConfig,
     oltp_creds_path: &Path,
     olap_creds_path: &Path,
+    micro_insert_creds_path: &Path,
 ) -> Result<(), String> {
     use prdb_engine::client_credentials::{read_client_credentials, write_client_credentials};
     use prdb_engine::client_protocol::ClientCredentials;
@@ -371,39 +481,55 @@ fn create_bench_users_and_credentials(
         .as_micros() as i64;
     let expires_at_us = now_us + 86_400_000_000;
 
-    let oltp_user = admin
-        .create_user_with_profile("bench_oltp_user", "bench_oltp")
-        .map_err(|e| format!("create bench_oltp_user failed: {e}"))?;
-    let mut oltp_tok = admin
-        .issue_token(oltp_user.identity_id, "bench_oltp", expires_at_us)
-        .map_err(|e| format!("issue bench_oltp_user token failed: {e}"))?;
-    write_client_credentials(
-        oltp_creds_path,
-        &ClientCredentials {
-            token_id: oltp_tok.token_id,
-            token_secret: *oltp_tok.token_secret(),
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = &mut oltp_tok;
+    // `provision` never deletes --run-dir, so a retry after a failure further
+    // along (e.g. during data load) re-enters this function with these users
+    // already created from the prior attempt -- `create_user_with_profile`
+    // has no idempotent form and hard-fails on a duplicate name. The
+    // credentials file is the durable record of "already provisioned" for a
+    // given user here: if it's already on disk, the user (and its token)
+    // already exist, so skip straight past creation and token issuance.
+    let create_bench_user = |admin: &mut AdminClient,
+                             name: &str,
+                             profile: &str,
+                             creds_path: &Path|
+     -> Result<(), String> {
+        if creds_path.exists() {
+            return Ok(());
+        }
+        let user = admin
+            .create_user_with_profile(name, profile)
+            .map_err(|e| format!("create {name} failed: {e}"))?;
+        let mut tok = admin
+            .issue_token(user.identity_id, profile, expires_at_us)
+            .map_err(|e| format!("issue {name} token failed: {e}"))?;
+        write_client_credentials(
+            creds_path,
+            &ClientCredentials {
+                token_id: tok.token_id,
+                token_secret: *tok.token_secret(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = &mut tok;
+        Ok(())
+    };
 
-    let olap_user = admin
-        .create_user_with_profile("bench_olap_user", "bench_olap")
-        .map_err(|e| format!("create bench_olap_user failed: {e}"))?;
-    let mut olap_tok = admin
-        .issue_token(olap_user.identity_id, "bench_olap", expires_at_us)
-        .map_err(|e| format!("issue bench_olap_user token failed: {e}"))?;
-    write_client_credentials(
-        olap_creds_path,
-        &ClientCredentials {
-            token_id: olap_tok.token_id,
-            token_secret: *olap_tok.token_secret(),
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = &mut olap_tok;
+    create_bench_user(&mut admin, "bench_oltp_user", "bench_oltp", oltp_creds_path)?;
+    create_bench_user(&mut admin, "bench_olap_user", "bench_olap", olap_creds_path)?;
+    create_bench_user(
+        &mut admin,
+        "bench_micro_insert_user",
+        "bench_micro_insert",
+        micro_insert_creds_path,
+    )?;
     Ok(())
 }
+
+/// Sleep this long after a failed query submission before a worker loop
+/// retries. Without it, a worker whose backend connection is down (e.g. the
+/// server mid-restart) busy-spins at syscall speed, turning a few seconds of
+/// real unavailability into hundreds of thousands of counted "errors".
+const WORKER_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 const LINEITEMS_PER_ORDER: usize = 4;
 
@@ -474,6 +600,7 @@ fn provision_profiles_and_schema(
     logger: &QueryLogger,
     oltp_creds_path: &Path,
     olap_creds_path: &Path,
+    micro_insert_creds_path: &Path,
 ) -> Result<(), String> {
     let (
         oltp_mem,
@@ -498,6 +625,13 @@ fn provision_profiles_and_schema(
     );
     let olap_profile_sql = format!(
         "CREATE WORKLOAD PROFILE IF NOT EXISTS bench_olap FROM large_analytical WITH (memory_max_bytes = {olap_mem}, max_invocation_scan_work = {olap_scan_work}, max_total_result_bytes = {olap_result_bytes}, spill_max_bytes = {olap_spill_bytes}, max_deadline_ms = {olap_deadline});"
+    );
+    // The micro-insert workload is a latency-sensitive operational writer,
+    // same class as OLTP, so it shares bench_oltp's sizing rather than
+    // inheriting admin's bench_load profile (tuned for bulk COPY throughput,
+    // not single-row insert latency).
+    let micro_insert_profile_sql = format!(
+        "CREATE WORKLOAD PROFILE IF NOT EXISTS bench_micro_insert FROM large_operational WITH (memory_max_bytes = {oltp_mem}, max_deadline_ms = {oltp_deadline});"
     );
     // The initial data load runs cfg.load_threads concurrent interactive-sql
     // submissions as the "admin" principal. Left unassigned, "admin" keeps
@@ -526,43 +660,58 @@ fn provision_profiles_and_schema(
         "CREATE SCHEMA IF NOT EXISTS bench;",
         oltp_profile_sql.as_str(),
         olap_profile_sql.as_str(),
+        micro_insert_profile_sql.as_str(),
         load_profile_sql.as_str(),
-        "ALTER USER admin WORKLOAD PROFILE bench_load;",
     ];
     for stmt in pre_stmts {
         run_admin_sql(cfg, logger, stmt)?;
     }
-    create_bench_users_and_credentials(cfg, oltp_creds_path, olap_creds_path)?;
-    let stmts = [
+    // `ALTER USER ... WORKLOAD PROFILE` has no `IF NOT EXISTS`-style
+    // idempotent form: the server rejects it outright as a no-op once admin
+    // is already on bench_load (e.g. because a prior `provision` run got
+    // this far before failing later, during the data load).
+    run_admin_sql_idempotent(cfg, logger, "ALTER USER admin WORKLOAD PROFILE bench_load;");
+    create_bench_users_and_credentials(
+        cfg,
+        oltp_creds_path,
+        olap_creds_path,
+        micro_insert_creds_path,
+    )?;
+    for stmt in [
         "GRANT USAGE ON SCHEMA bench TO USER admin;",
         "GRANT USAGE ON SCHEMA bench TO USER bench_oltp_user;",
         "GRANT USAGE ON SCHEMA bench TO USER bench_olap_user;",
-        "CREATE TABLE bench.warehouse (w_id BIGINT NOT NULL, w_name TEXT NOT NULL, w_ytd DECIMAL(12,2) NOT NULL, w_tax DECIMAL(4,4) NOT NULL);",
-        "CREATE TABLE bench.district (d_id BIGINT NOT NULL, d_w_id BIGINT NOT NULL, d_name TEXT NOT NULL, d_ytd DECIMAL(12,2) NOT NULL, d_next_o_id BIGINT NOT NULL);",
-        "CREATE TABLE bench.customer (c_id BIGINT NOT NULL, c_d_id BIGINT NOT NULL, c_w_id BIGINT NOT NULL, c_last TEXT NOT NULL, c_balance DECIMAL(12,2) NOT NULL, c_ytd_payment DECIMAL(12,2) NOT NULL, c_payment_cnt BIGINT NOT NULL);",
-        "CREATE TABLE bench.orders (o_id BIGINT NOT NULL, o_d_id BIGINT NOT NULL, o_w_id BIGINT NOT NULL, o_c_id BIGINT NOT NULL, o_ol_cnt BIGINT NOT NULL);",
-        "CREATE TABLE bench.order_line (ol_o_id BIGINT NOT NULL, ol_d_id BIGINT NOT NULL, ol_w_id BIGINT NOT NULL, ol_number BIGINT NOT NULL, ol_i_id BIGINT NOT NULL, ol_amount DECIMAL(12,2) NOT NULL, ol_quantity BIGINT NOT NULL);",
-        "CREATE TABLE bench.stock (s_i_id BIGINT NOT NULL, s_w_id BIGINT NOT NULL, s_quantity BIGINT NOT NULL);",
-        "CREATE TABLE bench.item (i_id BIGINT NOT NULL, i_name TEXT NOT NULL, i_price DECIMAL(10,2) NOT NULL);",
-        "CREATE TABLE bench.region (r_regionkey BIGINT NOT NULL, r_name TEXT NOT NULL);",
-        "CREATE TABLE bench.nation (n_nationkey BIGINT NOT NULL, n_name TEXT NOT NULL, n_regionkey BIGINT NOT NULL);",
-        "CREATE TABLE bench.supplier (s_suppkey BIGINT NOT NULL, s_name TEXT NOT NULL, s_nationkey BIGINT NOT NULL, s_acctbal DECIMAL(12,2) NOT NULL);",
-        "CREATE TABLE bench.part (p_partkey BIGINT NOT NULL, p_name TEXT NOT NULL, p_size BIGINT NOT NULL, p_retailprice DECIMAL(12,2) NOT NULL);",
-        "CREATE TABLE bench.h_orders (o_orderkey BIGINT NOT NULL, o_custkey BIGINT NOT NULL, o_orderstatus TEXT NOT NULL, o_totalprice DECIMAL(12,2) NOT NULL, o_orderdate BIGINT NOT NULL);",
-        "CREATE TABLE bench.lineitem (l_orderkey BIGINT NOT NULL, l_partkey BIGINT NOT NULL, l_suppkey BIGINT NOT NULL, l_linenumber BIGINT NOT NULL, l_quantity DECIMAL(12,2) NOT NULL, l_extendedprice DECIMAL(12,2) NOT NULL, l_discount DECIMAL(4,2) NOT NULL, l_tax DECIMAL(4,2) NOT NULL, l_returnflag TEXT NOT NULL, l_linestatus TEXT NOT NULL, l_shipdate BIGINT NOT NULL);",
-        "CREATE UNIQUE INDEX idx_warehouse_pk ON bench.warehouse (w_id);",
-        "CREATE UNIQUE INDEX idx_district_pk ON bench.district (d_w_id, d_id);",
-        "CREATE UNIQUE INDEX idx_customer_pk ON bench.customer (c_w_id, c_d_id, c_id);",
-        "CREATE UNIQUE INDEX idx_orders_pk ON bench.orders (o_w_id, o_d_id, o_id);",
-        "CREATE UNIQUE INDEX idx_order_line_pk ON bench.order_line (ol_w_id, ol_d_id, ol_o_id, ol_number);",
-        "CREATE UNIQUE INDEX idx_stock_pk ON bench.stock (s_w_id, s_i_id);",
-        "CREATE UNIQUE INDEX idx_item_pk ON bench.item (i_id);",
-        "CREATE UNIQUE INDEX idx_region_pk ON bench.region (r_regionkey);",
-        "CREATE UNIQUE INDEX idx_nation_pk ON bench.nation (n_nationkey);",
-        "CREATE UNIQUE INDEX idx_supplier_pk ON bench.supplier (s_suppkey);",
-        "CREATE UNIQUE INDEX idx_part_pk ON bench.part (p_partkey);",
-        "CREATE UNIQUE INDEX idx_h_orders_pk ON bench.h_orders (o_orderkey);",
-        "CREATE UNIQUE INDEX idx_lineitem_pk ON bench.lineitem (l_orderkey, l_linenumber);",
+        "GRANT USAGE ON SCHEMA bench TO USER bench_micro_insert_user;",
+    ] {
+        run_admin_sql_idempotent(cfg, logger, stmt);
+    }
+    let stmts = [
+        "CREATE TABLE IF NOT EXISTS bench.warehouse (w_id BIGINT NOT NULL, w_name TEXT NOT NULL, w_ytd DECIMAL(12,2) NOT NULL, w_tax DECIMAL(4,4) NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.district (d_id BIGINT NOT NULL, d_w_id BIGINT NOT NULL, d_name TEXT NOT NULL, d_ytd DECIMAL(12,2) NOT NULL, d_next_o_id BIGINT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.customer (c_id BIGINT NOT NULL, c_d_id BIGINT NOT NULL, c_w_id BIGINT NOT NULL, c_last TEXT NOT NULL, c_balance DECIMAL(12,2) NOT NULL, c_ytd_payment DECIMAL(12,2) NOT NULL, c_payment_cnt BIGINT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.orders (o_id BIGINT NOT NULL, o_d_id BIGINT NOT NULL, o_w_id BIGINT NOT NULL, o_c_id BIGINT NOT NULL, o_ol_cnt BIGINT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.order_line (ol_o_id BIGINT NOT NULL, ol_d_id BIGINT NOT NULL, ol_w_id BIGINT NOT NULL, ol_number BIGINT NOT NULL, ol_i_id BIGINT NOT NULL, ol_amount DECIMAL(12,2) NOT NULL, ol_quantity BIGINT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.stock (s_i_id BIGINT NOT NULL, s_w_id BIGINT NOT NULL, s_quantity BIGINT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.item (i_id BIGINT NOT NULL, i_name TEXT NOT NULL, i_price DECIMAL(10,2) NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.region (r_regionkey BIGINT NOT NULL, r_name TEXT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.nation (n_nationkey BIGINT NOT NULL, n_name TEXT NOT NULL, n_regionkey BIGINT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.supplier (s_suppkey BIGINT NOT NULL, s_name TEXT NOT NULL, s_nationkey BIGINT NOT NULL, s_acctbal DECIMAL(12,2) NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.part (p_partkey BIGINT NOT NULL, p_name TEXT NOT NULL, p_size BIGINT NOT NULL, p_retailprice DECIMAL(12,2) NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.h_orders (o_orderkey BIGINT NOT NULL, o_custkey BIGINT NOT NULL, o_orderstatus TEXT NOT NULL, o_totalprice DECIMAL(12,2) NOT NULL, o_orderdate BIGINT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS bench.lineitem (l_orderkey BIGINT NOT NULL, l_partkey BIGINT NOT NULL, l_suppkey BIGINT NOT NULL, l_linenumber BIGINT NOT NULL, l_quantity DECIMAL(12,2) NOT NULL, l_extendedprice DECIMAL(12,2) NOT NULL, l_discount DECIMAL(4,2) NOT NULL, l_tax DECIMAL(4,2) NOT NULL, l_returnflag TEXT NOT NULL, l_linestatus TEXT NOT NULL, l_shipdate BIGINT NOT NULL);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_warehouse_pk ON bench.warehouse (w_id);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_district_pk ON bench.district (d_w_id, d_id);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_customer_pk ON bench.customer (c_w_id, c_d_id, c_id);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pk ON bench.orders (o_w_id, o_d_id, o_id);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_order_line_pk ON bench.order_line (ol_w_id, ol_d_id, ol_o_id, ol_number);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_pk ON bench.stock (s_w_id, s_i_id);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_item_pk ON bench.item (i_id);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_region_pk ON bench.region (r_regionkey);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_nation_pk ON bench.nation (n_nationkey);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_supplier_pk ON bench.supplier (s_suppkey);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_part_pk ON bench.part (p_partkey);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_h_orders_pk ON bench.h_orders (o_orderkey);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_lineitem_pk ON bench.lineitem (l_orderkey, l_linenumber);",
     ];
     for stmt in stmts {
         run_admin_sql(cfg, logger, stmt)?;
@@ -596,72 +745,52 @@ fn provision_profiles_and_schema(
         ),
     ];
     for (t, cols) in tables {
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE bench.{t} TO USER admin;"),
-        )?;
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!(
+        // GRANT has no idempotent SQL form, so use the tolerant helper (a
+        // retry re-running this against already-granted tables from a prior
+        // provision attempt must not hard-fail).
+        for stmt in [
+            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE bench.{t} TO USER admin;"),
+            format!(
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE bench.{t} TO USER bench_oltp_user;"
             ),
-        )?;
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!("GRANT SELECT ON TABLE bench.{t} TO USER bench_olap_user;"),
-        )?;
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!(
-                "CREATE ROW POLICY allow_sel_{t} ON bench.{t} FOR SELECT TO USER admin, USER bench_oltp_user, USER bench_olap_user AS ALLOW USING (TRUE);"
+            format!("GRANT SELECT ON TABLE bench.{t} TO USER bench_olap_user;"),
+            format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE bench.{t} TO USER bench_micro_insert_user;"
             ),
-        )?;
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!(
-                "CREATE ROW POLICY allow_ins_{t} ON bench.{t} FOR INSERT TO USER admin, USER bench_oltp_user AS ALLOW WITH CHECK (TRUE);"
+        ] {
+            run_admin_sql_idempotent(cfg, logger, &stmt);
+        }
+        // `CREATE OR REPLACE POLICY` requires the policy to already exist
+        // (it rejects replacing an absent one), so it cannot substitute for
+        // `IF NOT EXISTS` on a first-time, fresh-instance provisioning run.
+        // Use plain `CREATE POLICY` with the same tolerant helper as GRANT
+        // instead: these statements never change content between runs, so
+        // a retry's only failure mode is "already created previously".
+        for stmt in [
+            format!(
+                "CREATE ROW POLICY allow_sel_{t} ON bench.{t} FOR SELECT TO USER admin, USER bench_oltp_user, USER bench_olap_user, USER bench_micro_insert_user AS ALLOW USING (TRUE);"
             ),
-        )?;
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!(
-                "CREATE ROW POLICY allow_upd_{t} ON bench.{t} FOR UPDATE TO USER admin, USER bench_oltp_user AS ALLOW USING (TRUE) WITH CHECK (TRUE);"
+            format!(
+                "CREATE ROW POLICY allow_ins_{t} ON bench.{t} FOR INSERT TO USER admin, USER bench_oltp_user, USER bench_micro_insert_user AS ALLOW WITH CHECK (TRUE);"
             ),
-        )?;
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!(
-                "CREATE ROW POLICY allow_del_{t} ON bench.{t} FOR DELETE TO USER admin, USER bench_oltp_user AS ALLOW USING (TRUE);"
+            format!(
+                "CREATE ROW POLICY allow_upd_{t} ON bench.{t} FOR UPDATE TO USER admin, USER bench_oltp_user, USER bench_micro_insert_user AS ALLOW USING (TRUE) WITH CHECK (TRUE);"
             ),
-        )?;
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!(
-                "CREATE CELL POLICY allow_cell_sel_{t} ON bench.{t} ({cols}) FOR SELECT TO USER admin, USER bench_oltp_user, USER bench_olap_user AS ALLOW USING (TRUE);"
+            format!(
+                "CREATE ROW POLICY allow_del_{t} ON bench.{t} FOR DELETE TO USER admin, USER bench_oltp_user, USER bench_micro_insert_user AS ALLOW USING (TRUE);"
             ),
-        )?;
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!(
-                "CREATE CELL POLICY allow_cell_ins_{t} ON bench.{t} ({cols}) FOR INSERT TO USER admin, USER bench_oltp_user AS ALLOW WITH CHECK (TRUE);"
+            format!(
+                "CREATE CELL POLICY allow_cell_sel_{t} ON bench.{t} ({cols}) FOR SELECT TO USER admin, USER bench_oltp_user, USER bench_olap_user, USER bench_micro_insert_user AS ALLOW USING (TRUE);"
             ),
-        )?;
-        run_admin_sql(
-            cfg,
-            logger,
-            &format!(
-                "CREATE CELL POLICY allow_cell_upd_{t} ON bench.{t} ({cols}) FOR UPDATE TO USER admin, USER bench_oltp_user AS ALLOW USING (TRUE) WITH CHECK (TRUE);"
+            format!(
+                "CREATE CELL POLICY allow_cell_ins_{t} ON bench.{t} ({cols}) FOR INSERT TO USER admin, USER bench_oltp_user, USER bench_micro_insert_user AS ALLOW WITH CHECK (TRUE);"
             ),
-        )?;
+            format!(
+                "CREATE CELL POLICY allow_cell_upd_{t} ON bench.{t} ({cols}) FOR UPDATE TO USER admin, USER bench_oltp_user, USER bench_micro_insert_user AS ALLOW USING (TRUE) WITH CHECK (TRUE);"
+            ),
+        ] {
+            run_admin_sql_idempotent(cfg, logger, &stmt);
+        }
     }
     Ok(())
 }
@@ -746,6 +875,14 @@ fn generate_and_load_data(
     query_dir: &Path,
 ) -> Result<(), String> {
     let load_threads = cfg.load_threads.max(1);
+    // The original fixed 60s budget was sized for the default 1000-row
+    // chunk. A larger --insert-batch-size needs proportionally more time to
+    // encode/upload/commit; scale with it, floored at the original 60s.
+    // The supervisor's global admission ceiling is lower than bulk_load's
+    // profile ceiling, so cap at the value PREPARE will actually accept.
+    let load_deadline_ms = ((60_000.0 * (cfg.insert_batch_size as f64 / 1000.0)).max(60_000.0))
+        .min(prdb_engine::supervisor::DEFAULT_MAX_DEADLINE_MS as f64)
+        as u64;
     let copy_timings = env::var_os("PRDB_BENCH_COPY_TIMINGS").is_some_and(|value| value == "1");
     let load_clock = Instant::now();
     let (sender, receiver) = mpsc::sync_channel::<LoadWorkItem>(load_threads * 4);
@@ -818,7 +955,7 @@ fn generate_and_load_data(
                             &scope_bytes,
                             &receipt_path,
                             &mut [],
-                            60_000,
+                            load_deadline_ms,
                             &mut persistent,
                         );
                         (autocommit_result(outcome), sql.trim_end().to_owned())
@@ -850,7 +987,7 @@ fn generate_and_load_data(
                             copy_rows,
                             &scope_bytes,
                             &receipt_path,
-                            60_000,
+                            load_deadline_ms,
                             &mut persistent,
                             copy_timings.then_some(&mut observe as &mut dyn FnMut(_)),
                         );
@@ -874,7 +1011,7 @@ fn generate_and_load_data(
                     &logger,
                     "data_load",
                     "admin",
-                    "operational",
+                    "bulk_load",
                     elapsed_us,
                     res.is_ok(),
                     &log_label,
@@ -999,6 +1136,28 @@ fn generate_and_load_data(
         // 60-statement/60KB SQL-text batch cap to respect.
         use prdb_engine::transaction::InsertInput;
         use prdb_engine::tuple::{ColumnSchema, ScalarType, ScalarValue};
+        // Isolates CPY1 encode time from the upload+commit time already
+        // broken out by `copy_client::run_copy_chunk_observed`'s
+        // `CopyAttempt` observer, so --copy-timings can show whether
+        // single-threaded chunk encoding (this always runs on the data-
+        // generation thread, never on a --load-threads worker) is a
+        // meaningful fraction of a large chunk's wall time.
+        let encode_copy_chunk_timed = |table: &str,
+                                       columns: &[ColumnSchema],
+                                       chunk: &[Vec<InsertInput>]|
+         -> Result<Vec<u8>, String> {
+            let t0 = Instant::now();
+            let encoded = prdb_engine::copy_client::encode_copy_chunk(columns, chunk);
+            if copy_timings {
+                let encode_us = t0.elapsed().as_micros();
+                let bytes = encoded.as_ref().map(Vec::len).unwrap_or(0);
+                eprintln!(
+                    "copy_encode table={table} rows={} bytes={bytes} encode_us={encode_us}",
+                    chunk.len()
+                );
+            }
+            encoded.map_err(|e| e.to_string())
+        };
         let bulk_load_limits = prdb_engine::workload_profile::WorkloadProfileLimits::bulk_load();
         let effective_batch_rows = cfg
             .insert_batch_size
@@ -1041,8 +1200,7 @@ fn generate_and_load_data(
                 decimal((1000 + (k % 100) * 100) as i128),
             ]);
             if chunk.len() >= effective_batch_rows || k == items {
-                let copy_rows = prdb_engine::copy_client::encode_copy_chunk(&item_columns, &chunk)
-                    .map_err(|e| e.to_string())?;
+                let copy_rows = encode_copy_chunk_timed("item", &item_columns, &chunk)?;
                 load_copy_chunk(
                     "bench",
                     "item",
@@ -1088,9 +1246,7 @@ fn generate_and_load_data(
                 big_int((19950101 + (k % 1000)) as i64),
             ]);
             if chunk.len() >= effective_batch_rows || k == h_orders {
-                let copy_rows =
-                    prdb_engine::copy_client::encode_copy_chunk(&h_orders_columns, &chunk)
-                        .map_err(|e| e.to_string())?;
+                let copy_rows = encode_copy_chunk_timed("h_orders", &h_orders_columns, &chunk)?;
                 load_copy_chunk(
                     "bench",
                     "h_orders",
@@ -1183,9 +1339,7 @@ fn generate_and_load_data(
                 big_int((19950201 + (k % 1000)) as i64),
             ]);
             if chunk.len() >= effective_batch_rows || idx + 1 == total_lineitems {
-                let copy_rows =
-                    prdb_engine::copy_client::encode_copy_chunk(&lineitem_columns, &chunk)
-                        .map_err(|e| e.to_string())?;
+                let copy_rows = encode_copy_chunk_timed("lineitem", &lineitem_columns, &chunk)?;
                 load_copy_chunk(
                     "bench",
                     "lineitem",
@@ -1474,6 +1628,7 @@ fn main() {
     let result = match raw_args.get(1).map(String::as_str) {
         Some("provision") => run_provision(),
         Some("run-test") => run_test(),
+        Some("wait-ready") => run_wait_ready(),
         Some("verify-load") if raw_args.len() == 4 => {
             verify_load(Path::new(&raw_args[2]), Path::new(&raw_args[3]))
                 .map_err(|error| error.to_string())
@@ -1496,6 +1651,7 @@ fn print_top_level_help() {
          Subcommands:\n\
          \u{20}\u{20}provision   Provision schema/workload profiles and load data into --run-dir\n\
          \u{20}\u{20}run-test    Run the measurement workload against an already-provisioned --run-dir\n\
+         \u{20}\u{20}wait-ready  Poll until the gateway can authenticate against its backend\n\
          \u{20}\u{20}verify-load INSTANCE_DIR RUN_DIR   Check durable benchmark row counts offline\n\
          Run `prdb-bench <subcommand> --help` for its options."
     );
@@ -1556,9 +1712,10 @@ fn run_provision() -> Result<(), String> {
 
     let oltp_creds = run_dir.join("oltp.creds");
     let olap_creds = run_dir.join("olap.creds");
+    let micro_insert_creds = run_dir.join("micro_insert.creds");
 
     println!("prdb-bench: provisioning schema and workload profiles...");
-    provision_profiles_and_schema(&cfg, &logger, &oltp_creds, &olap_creds)?;
+    provision_profiles_and_schema(&cfg, &logger, &oltp_creds, &olap_creds, &micro_insert_creds)?;
 
     use prdb_engine::authorization::Operation;
     let load_scope = run_dir.join("load.scope");
@@ -1619,6 +1776,15 @@ fn run_provision() -> Result<(), String> {
         &[Operation::Select],
         &[Operation::Select],
     )?;
+    let micro_insert_scope = run_dir.join("micro_insert.scope");
+    generate_scope(
+        &cfg,
+        &cfg.admin_credentials,
+        &micro_insert_scope,
+        &["h_orders"],
+        &[Operation::Insert],
+        &[Operation::Insert],
+    )?;
 
     write_provision_meta(&run_dir, cfg.size_gb, cfg.oltp_threads)?;
     println!(
@@ -1638,9 +1804,10 @@ fn run_test() -> Result<(), String> {
     let query_dir = run_dir.join("queries");
     let oltp_creds = run_dir.join("oltp.creds");
     let olap_creds = run_dir.join("olap.creds");
+    let micro_insert_creds = run_dir.join("micro_insert.creds");
     let oltp_scope = run_dir.join("oltp.scope");
     let olap_scope = run_dir.join("olap.scope");
-    let load_scope = run_dir.join("load.scope");
+    let micro_insert_scope = run_dir.join("micro_insert.scope");
 
     let (provisioned_size_gb, provisioned_oltp_threads) = read_provision_meta(&run_dir)?;
     let (provisioned_warehouses, _, _) =
@@ -1769,6 +1936,9 @@ fn run_test() -> Result<(), String> {
                         let entry = map.entry((*qname).to_owned()).or_default();
                         entry.latencies_us.push(elapsed_us);
                     }
+                    if res.is_err() {
+                        thread::sleep(WORKER_ERROR_BACKOFF);
+                    }
                 }
             }));
         }
@@ -1848,14 +2018,17 @@ fn run_test() -> Result<(), String> {
                         let entry = map.entry((*qname).to_owned()).or_default();
                         entry.latencies_us.push(elapsed_us);
                     }
+                    if res.is_err() {
+                        thread::sleep(WORKER_ERROR_BACKOFF);
+                    }
                 }
             }));
         }
     }
 
     if cfg.workload == WorkloadMode::MicroInsert {
-        let creds = cfg.admin_credentials.clone();
-        let scope = load_scope.clone();
+        let creds = micro_insert_creds.clone();
+        let scope = micro_insert_scope.clone();
         let batch_rows = cfg.micro_insert_batch_rows;
         let receipt_path = test_dir.join("bench_micro_insert_receipt.receipt");
         let stats_c = Arc::clone(&stats);
@@ -1957,6 +2130,9 @@ fn run_test() -> Result<(), String> {
                             .start_us
                             .push(timing.start_and_drain.as_micros() as u64);
                     }
+                }
+                if res.is_err() {
+                    thread::sleep(WORKER_ERROR_BACKOFF);
                 }
             }
         }));

@@ -141,6 +141,19 @@ impl<'db> StorageManager<'db> {
         &self,
         name: &str,
     ) -> Result<WorkloadProfile, IdentityLifecycleError> {
+        self.resolve_workload_profile_by_name_opt(name)?
+            .ok_or(IdentityLifecycleError::InvalidRequest)
+    }
+
+    /// Like `resolve_workload_profile_by_name`, but reports "no profile with
+    /// this name" as `Ok(None)` instead of collapsing it into
+    /// `Err(InvalidRequest)`, so callers that need to distinguish existence
+    /// from a malformed name (e.g. a `CREATE ... IF NOT EXISTS` existence
+    /// check) can do so.
+    pub fn resolve_workload_profile_by_name_opt(
+        &self,
+        name: &str,
+    ) -> Result<Option<WorkloadProfile>, IdentityLifecycleError> {
         if !is_normalized_principal_name(name) {
             return Err(IdentityLifecycleError::InvalidRequest);
         }
@@ -169,10 +182,10 @@ impl<'db> StorageManager<'db> {
                 .map_err(|_| IdentityLifecycleError::Storage)?;
             let profile = decode_workload_profile_record(profile_id, value.value())?;
             if profile.name == name {
-                return Ok(profile);
+                return Ok(Some(profile));
             }
         }
-        Err(IdentityLifecycleError::InvalidRequest)
+        Ok(None)
     }
 
     pub fn list_workload_profiles(&self) -> Result<Vec<WorkloadProfile>, IdentityLifecycleError> {

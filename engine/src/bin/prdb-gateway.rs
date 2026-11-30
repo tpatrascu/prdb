@@ -162,7 +162,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_total_result_bytes,
             accept_poll_interval: accept_poll_interval
                 .unwrap_or(GatewayRuntimeConfig::default().accept_poll_interval),
-            ..GatewayRuntimeConfig::default()
         },
         move || connector.connect(),
         Arc::clone(&shutdown),

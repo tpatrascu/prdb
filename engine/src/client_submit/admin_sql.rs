@@ -435,6 +435,40 @@ impl AdminClient {
     ) -> Result<AdminOperationResult, ClientSubmitError> {
         let statement = crate::ddl_sql::parse_create_workload_profile(sql)
             .map_err(|_| ClientSubmitError::InvalidAdministrativeRequest)?;
+        if statement.if_not_exists {
+            return Err(ClientSubmitError::InvalidAdministrativeRequest);
+        }
+        self.create_workload_profile_from_sql_statement(statement)
+    }
+
+    /// Execute `CREATE WORKLOAD PROFILE IF NOT EXISTS`. An existing profile
+    /// of the same name is a no-op; an absent one uses the ordinary create
+    /// path.
+    pub fn execute_create_workload_profile_if_not_exists_sql(
+        &mut self,
+        sql: &str,
+    ) -> Result<Option<AdminOperationResult>, ClientSubmitError> {
+        let statement = crate::ddl_sql::parse_create_workload_profile(sql)
+            .map_err(|_| ClientSubmitError::InvalidAdministrativeRequest)?;
+        if !statement.if_not_exists {
+            return Err(ClientSubmitError::InvalidAdministrativeRequest);
+        }
+        match self.resolve_workload_profile_sql_name(&statement.name) {
+            Ok(_) => {
+                self.list_runtime_invocations_page(1, None)?;
+                Ok(None)
+            }
+            Err(ClientSubmitError::InvalidAdministrativeRequest) => self
+                .create_workload_profile_from_sql_statement(statement)
+                .map(Some),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn create_workload_profile_from_sql_statement(
+        &mut self,
+        statement: crate::ddl_sql::CreateWorkloadProfileSql,
+    ) -> Result<AdminOperationResult, ClientSubmitError> {
         let settings = statement
             .settings
             .iter()
@@ -453,6 +487,22 @@ impl AdminClient {
         };
         self.execute_admin_operation("workload_profiles.create", args, Some("profile_id"))
             .map(|(result, _)| result)
+    }
+
+    pub(super) fn resolve_workload_profile_sql_name(
+        &mut self,
+        name: &str,
+    ) -> Result<[u8; 16], ClientSubmitError> {
+        let payload = format!(
+            "{{\"phase\":\"read\",\"operation_version\":1,\"operation\":\"workload_profiles.resolve\",\"arguments\":{{\"name\":\"{name}\"}}}}"
+        );
+        let response = self.transport.exchange(10, payload.into_bytes())?;
+        let fields = parse_flat_response(&response.payload)?;
+        if fields.len() != 1 {
+            return Err(ClientSubmitError::InvalidResponse);
+        }
+        response_id(&fields, "profile_id")
+            .map_err(|_| ClientSubmitError::InvalidAdministrativeRequest)
     }
 
     pub fn execute_alter_workload_profile_sql(

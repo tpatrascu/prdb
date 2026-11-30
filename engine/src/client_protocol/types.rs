@@ -542,6 +542,9 @@ pub enum ClientAdminRead {
         name: String,
         is_cell: Option<bool>,
     },
+    ResolveWorkloadProfileName {
+        name: String,
+    },
     ListSdkLibraries,
     ListSdkLibrariesPage {
         page_limit: usize,
@@ -632,6 +635,9 @@ pub enum ClientAdminCommand {
         table_id: [u8; 16],
         name: String,
         is_cell: Option<bool>,
+    },
+    ResolveWorkloadProfileName {
+        name: String,
     },
     ListSdkLibraries,
     ListSdkLibrariesPage {

@@ -17,11 +17,12 @@ Usage:
                               [--runtime-profile NAME] [--cpu-baseline NAME]
                               [--expires-in-seconds N]
   run_benchmark.sh stop NAME
-  run_benchmark.sh update NAME
+  run_benchmark.sh update NAME [--state-dir PATH]
   run_benchmark.sh delete NAME [--keep-data] [--yes]
   run_benchmark.sh list
   run_benchmark.sh provision NAME [--size-gb N] [--oltp-threads N]
                                   [--insert-batch-size N] [--load-threads N]
+                                  [--skip-compact]
   run_benchmark.sh run-test NAME [--workload mixed|tpcc|tpch|micro-insert]
                                  [--oltp-threads N] [--olap-threads N]
                                  [--duration-secs N] [--warmup-secs N]
@@ -40,11 +41,17 @@ list       Show every installed benchmark instance: name, port, running
            state, provisioned size/state.
 provision  Create schema/workload profiles and load TPC-C/TPC-H-style data
            into the instance. Only needs to run once per instance (or again
-           after `delete`); never deletes previously loaded data.
+           after `delete`); never deletes previously loaded data. Large
+           single-commit COPY chunks (e.g. a large --insert-batch-size) leave
+           a backlog of not-yet-reclaimed redb pages behind; afterwards this
+           stops the instance, runs `prdb-maintain compact` to reclaim it,
+           then restarts and waits for readiness. Pass --skip-compact to
+           leave that backlog in place (e.g. when immediately reprovisioning
+           a throwaway instance and the extra downtime isn't worth it).
 run-test   Run the OLTP/OLAP/micro-insert measurement workload against an
            already-provisioned instance. Safe to run repeatedly -- each
-           call writes its own timestamped results without touching the
-           loaded data.
+           call writes its own timestamped results. OLTP updates warehouse
+           rows and micro-insert adds h_orders rows.
 
 All instance state (database, binaries, credentials, systemd units) lives
 under $HOME (~/.local/state/prdb/instances/bench-NAME, ~/.config/...), never
@@ -54,7 +61,13 @@ EOF
 
 die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
 
-state_root_for() { printf '%s/.local/state/prdb/instances/bench-%s' "$HOME" "$1"; }
+state_root_for() {
+    if [[ -n "${BENCH_STATE_DIR_OVERRIDE:-}" ]]; then
+        printf '%s' "$BENCH_STATE_DIR_OVERRIDE"
+    else
+        printf '%s/.local/state/prdb/instances/bench-%s' "$HOME" "$1"
+    fi
+}
 unit_root_dir() { printf '%s/.config/systemd/user' "$HOME"; }
 supervisor_unit_for() { printf 'prdb-bench-%s-supervisor.service' "$1"; }
 gateway_unit_for() { printf 'prdb-bench-%s-gateway.service' "$1"; }
@@ -85,6 +98,27 @@ load_meta() {
     source "$meta"
     EXEC_ROOT="$state_root/bin"
     META_PATH="$meta"
+}
+
+# Polls until NAME's gateway can authenticate a connection against its
+# backend (not just `systemctl --user is-active`, which goes true the
+# instant the process is exec'd -- long before the supervisor behind it has
+# actually created its service socket). Dies if it isn't ready within
+# TIMEOUT_SECS.
+#
+# The default covers a cold-start validation pass over a sizeable, already-
+# loaded database, not just process startup -- a multi-GB instance (e.g. one
+# that accumulated extra rows across several interrupted `provision` runs)
+# can legitimately take over a minute to come back up after `start`/
+# `update`/`provision` restarts it, well past a tight few-second timeout.
+wait_for_instance_ready() {
+    local name=$1 timeout_secs=${2:-120}
+    load_meta "$name"
+    "$EXEC_ROOT/prdb-bench" wait-ready \
+        --address "127.0.0.1:${PORT:?missing PORT in $META_PATH}" \
+        --admin-credentials "${ADMIN_CREDENTIALS:?missing ADMIN_CREDENTIALS in $META_PATH}" \
+        --timeout-secs "$timeout_secs" \
+        || die "instance '$name' did not become ready within ${timeout_secs}s after restart"
 }
 
 cmd_start() {
@@ -120,12 +154,13 @@ cmd_start() {
         echo "$PROG: starting existing instance '$name'..."
         systemctl --user start "$supervisor_unit"
         systemctl --user start "$gateway_unit"
+        wait_for_instance_ready "$name"
         echo "$PROG: instance '$name' started"
         return 0
     fi
 
-    echo "$PROG: building release binaries..."
-    cargo build --release --workspace --locked
+    echo "$PROG: building the release profile..."
+    nix develop --no-update-lock-file -c make -f engine/sdk/Makefile release-profile
 
     local bin_dir="$REPO_ROOT/target/release"
     local -a runtime_args=()
@@ -154,9 +189,22 @@ cmd_stop() {
 }
 
 cmd_update() {
-    local name=${1:-}
+    local name= state_dir=
+    while (($#)); do
+        case "$1" in
+            --state-dir) (($# >= 2)) || die 'missing value for --state-dir'; state_dir=$2; shift 2;;
+            --help|-h) usage; return 0;;
+            -*) die "unknown option: $1";;
+            *) if [[ -z "$name" ]]; then name=$1; shift; else die "unexpected argument: $1"; fi;;
+        esac
+    done
     require_name "$name" update
     require_installed "$name"
+    if [[ -n "$state_dir" ]]; then
+        [[ "$state_dir" =~ ^/[A-Za-z0-9_./-]+$ ]] || die '--state-dir must be a simple absolute path'
+        [[ "$state_dir" == "$(realpath -m -- "$state_dir")" ]] || die '--state-dir must be canonical'
+        BENCH_STATE_DIR_OVERRIDE=$state_dir
+    fi
 
     local state_root exec_root
     state_root=$(state_root_for "$name")
@@ -166,17 +214,64 @@ cmd_update() {
     gateway_unit=$(gateway_unit_for "$name")
 
     echo "$PROG: building release binaries and SQL SDK shared library..."
-    cargo build --release --workspace --locked
-    if command -v nix >/dev/null 2>&1; then
-        nix develop --no-update-lock-file -c make -f engine/sdk/Makefile sdk-shared-release
-    else
-        make -f engine/sdk/Makefile sdk-shared-release
-    fi
+    nix develop --no-update-lock-file -c cargo build --release --workspace --locked
+    nix develop --no-update-lock-file -c make -f engine/sdk/Makefile sdk-shared-release
 
     local bin_dir="$REPO_ROOT/target/release"
     local sdk_release_src="$REPO_ROOT/target/sdk-v1/releases/linux-x86_64/x86_64-v1/nixos-x86_64-glibc-2.42/sdk-1-abis1"
+    # A rebuild may select different Nix store paths for the dynamic loader
+    # and shared libraries. Refresh both the supervisor's worker allowlist
+    # and the gateway's Landlock rules before either service restarts.
+    local supervisor_env="$HOME/.config/prdb/instances/bench-$name-supervisor.env"
+    local gateway_env="$HOME/.config/prdb/instances/bench-$name-gateway.env"
+    [[ -f "$supervisor_env" && -f "$gateway_env" ]] || die "missing service environment for '$name'"
+    # shellcheck disable=SC1090
+    source "$supervisor_env"
+    # shellcheck disable=SC1090
+    source "$gateway_env"
+    local -a old_supervisor_args refreshed_supervisor_args runtime_files gateway_files gateway_args
+    read -r -a old_supervisor_args <<< "$PRDB_SUPERVISOR_ARGS"
+    read -r -a gateway_args <<< "$PRDB_GATEWAY_ARGS"
+    refreshed_supervisor_args=()
+    for ((i=0; i<${#old_supervisor_args[@]}; i++)); do
+        if [[ "${old_supervisor_args[i]}" == --runtime-read-execute ]]; then
+            ((i+=1))
+        else
+            refreshed_supervisor_args+=("${old_supervisor_args[i]}")
+        fi
+    done
+    mapfile -t runtime_files < <(ldd "$bin_dir/prdb-executor" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u)
+    mapfile -t gateway_files < <(ldd "$bin_dir/prdb-gateway" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u)
+    ((${#runtime_files[@]} && ${#gateway_files[@]})) || die 'could not resolve rebuilt runtime libraries'
+    for path in "${runtime_files[@]}"; do refreshed_supervisor_args+=(--runtime-read-execute "$path"); done
+    local -A traverse_seen=()
+    add_ancestors() {
+        local current=$1
+        [[ ! -d "$current" ]] || traverse_seen["$current"]=1
+        current=$(dirname -- "$current")
+        while [[ "$current" != / ]]; do
+            traverse_seen["$current"]=1
+            current=$(dirname -- "$current")
+        done
+        traverse_seen[/]=1
+    }
+    local runtime_root="/run/user/$(id -u)/prdb/bench-$name"
+    for path in "$exec_root/prdb-gateway" "$runtime_root" "${gateway_files[@]}"; do add_ancestors "$path"; done
+    local -a traverse_paths=()
+    mapfile -t traverse_paths < <(printf '%s\n' "${!traverse_seen[@]}" | awk '{print length, $0}' | sort -n | cut -d' ' -f2-)
+    env_escape_words() { local out= item; for item in "$@"; do [[ -z "$out" ]] || out+='\ '; out+=$item; done; printf '%s' "$out"; }
+    systemctl --user stop "$gateway_unit" "$supervisor_unit"
+    {
+        printf 'PRDB_SUPERVISOR_ARGS=%s\n' "$(env_escape_words "${refreshed_supervisor_args[@]}")"
+        printf 'PRDB_AUDIT_JSONL_PATH=%s\n' "$PRDB_AUDIT_JSONL_PATH"
+        printf 'PRDB_BENCH_COPY_TIMINGS=%s\n' "$PRDB_BENCH_COPY_TIMINGS"
+    } > "$supervisor_env"
+    {
+        printf 'PRDB_GATEWAY_ARGS=%s\n' "$(env_escape_words "${gateway_args[@]}")"
+        printf 'PRDB_GATEWAY_LANDLOCK_TRAVERSE_PATHS=%s\n' "$(env_escape_words "${traverse_paths[@]}")"
+        printf 'PRDB_GATEWAY_LANDLOCK_PATHS=%s\n' "$(env_escape_words "$exec_root/prdb-gateway" "${gateway_files[@]}")"
+    } > "$gateway_env"
     echo "$PROG: redeploying binaries and SDK library for instance '$name' only (other instances are unaffected)..."
-    systemctl --user stop "$gateway_unit" "$supervisor_unit" 2>/dev/null || true
     for bin in prdb-supervisor prdb-gateway prdb-executor prdb-optimizer prdb-init prdb-maintain prdb-landlock-run prdb-bench prdb-client; do
         install -m 0755 "$bin_dir/$bin" "$exec_root/$bin"
     done
@@ -190,6 +285,7 @@ cmd_update() {
     echo "$PROG: restarting instance '$name'..."
     systemctl --user start "$supervisor_unit"
     systemctl --user start "$gateway_unit"
+    wait_for_instance_ready "$name"
     echo "$PROG: instance '$name' updated and restarted"
 }
 
@@ -243,7 +339,7 @@ cmd_list() {
 }
 
 cmd_provision() {
-    local name= size_gb= oltp_threads= insert_batch_size=1000 load_threads=
+    local name= size_gb= oltp_threads= insert_batch_size=1000 load_threads= skip_compact=0
     local -a extra=()
     while (($#)); do
         case "$1" in
@@ -252,6 +348,7 @@ cmd_provision() {
             --insert-batch-size) insert_batch_size=$2; shift 2;;
             --load-threads) load_threads=$2; shift 2;;
             --keep-data) extra+=(--keep-data); shift;;
+            --skip-compact) skip_compact=1; shift;;
             --help|-h) usage; return 0;;
             -*) die "unknown option: $1";;
             *) if [[ -z "$name" ]]; then name=$1; shift; else die "unexpected argument: $1"; fi;;
@@ -259,6 +356,9 @@ cmd_provision() {
     done
     require_name "$name" provision
     require_installed "$name"
+    systemctl --user is-active --quiet "$(gateway_unit_for "$name")" \
+        || die "instance '$name' is not running (use '$PROG start $name' first)"
+    wait_for_instance_ready "$name"
 
     load_meta "$name"
     size_gb=${size_gb:-${SIZE_GB:-5.0}}
@@ -277,6 +377,30 @@ cmd_provision() {
         --oltp-threads "$oltp_threads" \
         --insert-batch-size "$insert_batch_size" \
         "${extra[@]}"
+
+    if ((skip_compact)); then
+        echo "$PROG: --skip-compact set; leaving instance '$name' running with its post-load reclamation backlog in place"
+    else
+        # A large single-commit COPY chunk leaves a backlog of not-yet-
+        # reclaimed redb pages behind -- see doc/benchmark.md's
+        # Troubleshooting section. prdb-maintain compact needs exclusive
+        # access to the database file, so the instance must be stopped
+        # first; restart it afterwards regardless of whether compaction
+        # itself succeeded, so provisioning never exits with the instance
+        # left down.
+        echo "$PROG: compacting instance '$name' to reclaim its post-load redb backlog..."
+        local instance_dir
+        instance_dir="$(state_root_for "$name")/instance"
+        systemctl --user stop "$(gateway_unit_for "$name")" "$(supervisor_unit_for "$name")"
+        if "$EXEC_ROOT/prdb-maintain" compact --instance-dir "$instance_dir"; then
+            echo "$PROG: compaction finished for '$name'"
+        else
+            echo "$PROG: warning: compaction failed for '$name'; continuing with the backlog in place" >&2
+        fi
+        systemctl --user start "$(supervisor_unit_for "$name")"
+        systemctl --user start "$(gateway_unit_for "$name")"
+        wait_for_instance_ready "$name"
+    fi
 
     local now
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -306,6 +430,7 @@ cmd_run_test() {
     require_installed "$name"
     systemctl --user is-active --quiet "$(gateway_unit_for "$name")" \
         || die "instance '$name' is not running (use '$PROG start $name' first)"
+    wait_for_instance_ready "$name" 10
 
     load_meta "$name"
     [[ "${PROVISIONED:-0}" == "1" ]] \

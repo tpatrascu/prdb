@@ -139,6 +139,8 @@ exec_root="$state_root/bin"
 unit_root="$home/.config/systemd/user"
 runtime_root="/run/user/$uid/prdb/$name"
 instance_dir="$state_root/instance"
+lock_path="$instance_dir/.prdb.lock"
+(( ${#lock_path} < 108 )) || die 'state directory path is too long for the instance Unix lock socket; choose a shorter --state-dir'
 scratch_dir="$state_root/scratch"
 spill_dir="$state_root/spill"
 sdk_repo_dir="$state_root/sdk-repo"

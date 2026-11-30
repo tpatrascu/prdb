@@ -256,10 +256,14 @@ int32_t prdb_sdk_sql_execute_copy_v1(
     uint64_t frame_capacity = insert_request_capacity < PRDB_QUERY_MAX_IPC_REQUEST_BYTES
         ? insert_request_capacity
         : PRDB_QUERY_MAX_IPC_REQUEST_BYTES;
-    /* Sized for the ≤128-row-per-call stage_inserts batching below, not
-     * copy_chunk_rows -- a stage_inserts call never handles more than 128
-     * rows regardless of how many rows this outer pass decoded. */
-    uint8_t row_handles[128 * 16];
+    /* Sized for the stage_inserts batching below, which caps each IPC call
+     * at PRDB_SDK_SQL_COPY_MAX_CHUNK_ROWS rows -- matching both the wire
+     * protocol's own per-message row cap (engine/src/executor_ipc.rs's
+     * encode_mutation_batch/decode_mutation_batch MAX_ROWS) and
+     * prdb_sdk_executor_stage_inserts_v1's row_count ceiling, so a whole
+     * outer decode chunk fits in as few stage_inserts calls as the 1 MiB
+     * frame size allows. */
+    uint8_t row_handles[PRDB_SDK_SQL_COPY_MAX_CHUNK_ROWS * 16];
     uint32_t total_inserted = 0;
     while (offset < copy_rows_data_len) {
         uint32_t chunk_rows = 0;
@@ -303,7 +307,8 @@ int32_t prdb_sdk_sql_execute_copy_v1(
         for (uint32_t first = 0; first < chunk_rows;) {
             uint64_t bytes = 4;
             uint32_t count = 0;
-            while (first + count < chunk_rows && count < 128) {
+            while (first + count < chunk_rows &&
+                   count < PRDB_SDK_SQL_COPY_MAX_CHUNK_ROWS) {
                 uint64_t record_bytes = insert_batch_row_record_bytes(
                     insert_values + (uint64_t)(first + count) * resolved.column_count,
                     resolved.column_count);

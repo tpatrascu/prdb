@@ -102,7 +102,8 @@ static int32_t dispatch_batch_statement(
     const prdb_sdk_sql_batch_statement_v1 *statement) {
     int32_t status = prdb_sdk_sql_run_statement_v1(
         host, schema, schema_len, statement->sql, statement->sql_len,
-        statement->parameters, statement->parameters_len);
+        statement->parameters, statement->parameters_len,
+        statement->copy_rows_data, statement->copy_rows_data_len);
     return status == PRDB_SDK_SQL_DISPATCH_OK ? 0 : status;
 }
 

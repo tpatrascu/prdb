@@ -1407,6 +1407,8 @@ mod worker {
                 "67108864",
                 "--max-sql-index-probe-candidates",
                 "128",
+                "--copy-rows-fd",
+                "10",
             ];
             let values = arguments.map(std::ffi::OsString::from);
             let parsed = parse_args(&values).unwrap();
@@ -1437,6 +1439,8 @@ mod worker {
                 "67108864",
                 "--max-sql-index-probe-candidates",
                 "128",
+                "--copy-rows-fd",
+                "10",
             ]
             .map(std::ffi::OsString::from);
             assert!(parse_args(&duplicate).is_err());

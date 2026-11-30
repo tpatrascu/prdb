@@ -1252,7 +1252,7 @@ pub(super) fn v1_source_validator_checks_legacy_ready_images_without_admitting_t
                 || (kb.starts_with(&2u16.to_be_bytes())
                     && kb.len() == 19
                     && kb[3..18] == [0x80; 15]
-                    && (4..=7).contains(&kb[18]))
+                    && (4..=8).contains(&kb[18]))
                 || (kb.starts_with(&15u16.to_be_bytes())
                     && kb.len() == 39
                     && kb[37..39] == 6u16.to_be_bytes())

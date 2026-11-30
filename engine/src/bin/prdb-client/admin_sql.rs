@@ -286,15 +286,29 @@ pub(super) fn admin_sql_with_credentials_once(
             &result.operation_id,
             result.commit_sequence,
         );
-    } else if let Some(_statement) = create_workload_profile_statement {
-        let result = client
-            .execute_create_workload_profile_sql(sql)
-            .map_err(|error| error.to_string())?;
-        print_operation(
-            "created workload profile",
-            &result.operation_id,
-            result.commit_sequence,
-        );
+    } else if let Some(statement) = create_workload_profile_statement {
+        if statement.if_not_exists {
+            match client
+                .execute_create_workload_profile_if_not_exists_sql(sql)
+                .map_err(|error| error.to_string())?
+            {
+                Some(result) => print_operation(
+                    "created workload profile",
+                    &result.operation_id,
+                    result.commit_sequence,
+                ),
+                None => println!("workload profile already exists; no operation committed"),
+            }
+        } else {
+            let result = client
+                .execute_create_workload_profile_sql(sql)
+                .map_err(|error| error.to_string())?;
+            print_operation(
+                "created workload profile",
+                &result.operation_id,
+                result.commit_sequence,
+            );
+        }
     } else if let Some(_statement) = alter_workload_profile_statement {
         let result = client
             .execute_alter_workload_profile_sql(sql)

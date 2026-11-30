@@ -1616,6 +1616,50 @@ pub(super) fn rejects_a_locator_whose_version_differs_from_its_row() {
     ));
 }
 
+/// A valid, matching row and index entry, but the `row_indexes` reverse
+/// marker holds non-empty garbage instead of being present-and-empty. The
+/// row-driven pass that cross-checks each row against its expected index
+/// entry no longer re-checks this marker itself (it's redundant with the
+/// index-driven pass's own exhaustive sweep over every `INDEXES` key) --
+/// this pins that the index-driven pass still independently catches it.
+pub(super) fn rejects_a_corrupted_reverse_marker_for_an_otherwise_valid_index_entry() {
+    let fixture = Fixture::new();
+    let database = fixture.database(2);
+    let table_id = [0x22; 16];
+    let row_id = [0x33; 16];
+    let key = row_key(table_id, row_id);
+    insert_row(&database, &key, 1);
+    put_table_and_column(&database, table_id, [0x66; 16], false);
+    let (catalog_key, catalog_value) = index_definition([0x44; 16], table_id);
+    put_catalog(&database, &catalog_key, &catalog_value);
+    let index_object = object_record([0x44; 16], 7);
+    put_catalog(&database, &index_object.0, &index_object.1);
+    let mut index_key = [0x44; 16].to_vec();
+    index_key.extend_from_slice(&[1, 0x80, 0, 0, 1]);
+    index_key.extend_from_slice(&row_id);
+    let locator = IndexLocator {
+        row_id,
+        row_version: 1,
+    }
+    .encode();
+    let write = database.begin_write().unwrap();
+    write
+        .open_table(INDEXES)
+        .unwrap()
+        .insert(&index_key[..], &locator[..])
+        .unwrap();
+    write
+        .open_table(ROW_INDEXES)
+        .unwrap()
+        .insert(&reverse_index_key(&key, &index_key)[..], &b"garbage"[..])
+        .unwrap();
+    write.commit().unwrap();
+    assert!(matches!(
+        validate_persisted_records(&database),
+        Err(StartupError::InvalidIndex)
+    ));
+}
+
 pub(super) fn rejects_catalog_record_stored_under_a_different_key() {
     let fixture = Fixture::new();
     let database = fixture.database(0);
