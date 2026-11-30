@@ -1323,6 +1323,25 @@ impl DescribePlanRelationsResponse {
                     body.extend_from_slice(&complete[3..]);
                     body
                 }
+                // The O(1) committed-population fast path (`fast_committed_population`)
+                // resolves the relation and its exact row estimate in one shot, closing
+                // the handle immediately rather than keeping it open for a later
+                // `EstimateRelationStats` round trip -- so there is no handle to encode
+                // here, only the resolved relation plus its estimate. A zero handle
+                // placeholder distinguishes this from the real-handle case above;
+                // `PlanningTableHandle::from_bytes` already rejects an all-zero token
+                // (it requires `PLANNING_TABLE_HANDLE_TOKEN_KIND` in byte 0), so decode
+                // can tell the two apart unambiguously.
+                (None, Some(_)) if entry.response.visible_rows_estimate.is_some() => {
+                    let complete = entry.response.encode()?;
+                    if complete.len() < 3 || complete[2] != 0 {
+                        return Err(PlannerRequestError::InvalidPayload);
+                    }
+                    let mut body = Vec::with_capacity(16 + complete.len() - 3);
+                    body.extend_from_slice(&[0u8; 16]);
+                    body.extend_from_slice(&complete[3..]);
+                    body
+                }
                 (None, None)
                     if !entry.response.proven_empty
                         && entry.response.visible_rows_estimate.is_none() =>
@@ -1383,15 +1402,25 @@ impl DescribePlanRelationsResponse {
                 if body.len() < 19 {
                     return Err(PlannerRequestError::InvalidPayload);
                 }
-                let handle = PlanningTableHandle::from_bytes(&body[..16])
-                    .ok_or(PlannerRequestError::InvalidPayload)?;
-                if !handles.insert(handle.to_bytes()) {
-                    return Err(PlannerRequestError::InvalidPayload);
-                }
+                // All-zero is the fast-path sentinel (see `encode`): a resolved
+                // relation with its estimate already in hand, no open handle.
+                // `PlanningTableHandle::from_bytes` never accepts an all-zero
+                // token (byte 0 must be `PLANNING_TABLE_HANDLE_TOKEN_KIND`), so
+                // this check and the real-handle decode below are unambiguous.
+                let handle = if body[..16] == [0u8; 16] {
+                    None
+                } else {
+                    let handle = PlanningTableHandle::from_bytes(&body[..16])
+                        .ok_or(PlannerRequestError::InvalidPayload)?;
+                    if !handles.insert(handle.to_bytes()) {
+                        return Err(PlannerRequestError::InvalidPayload);
+                    }
+                    Some(handle)
+                };
                 let mut complete = vec![0, 1, 0];
                 complete.extend_from_slice(&body[16..]);
                 entries.push(DescribePlanRelationBatchEntry {
-                    handle: Some(handle),
+                    handle,
                     response: DescribePlanRelationResponse::decode(&complete)?,
                 });
             }
@@ -1966,7 +1995,7 @@ mod scan_estimate_request_tests {
                 DescribePlanRelationBatchEntry {
                     handle: Some(handle.clone()),
                     response: super::DescribePlanRelationResponse {
-                        relation: Some(plan_relation),
+                        relation: Some(plan_relation.clone()),
                         proven_empty: false,
                         visible_rows_estimate: None,
                     },
@@ -1977,6 +2006,20 @@ mod scan_estimate_request_tests {
                         relation: None,
                         proven_empty: false,
                         visible_rows_estimate: None,
+                    },
+                },
+                // The `fast_committed_population` O(1) path: relation resolved
+                // and its exact row estimate already known, so no handle is
+                // kept open for a later `EstimateRelationStats` round trip.
+                // Regression coverage for the encode/decode gap this shape
+                // used to hit (`PlannerRequestError::InvalidPayload`, masked
+                // until real committed-population statistics existed).
+                DescribePlanRelationBatchEntry {
+                    handle: None,
+                    response: super::DescribePlanRelationResponse {
+                        relation: Some(plan_relation),
+                        proven_empty: false,
+                        visible_rows_estimate: Some(4_880_644),
                     },
                 },
             ],

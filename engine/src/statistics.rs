@@ -4,7 +4,13 @@
 pub const MAX_COMMITTED_POPULATION_ROWS: u64 = 16_384;
 /// Maximum committed rows allowed in an exact protected population record.
 /// This is an implementation envelope, not a production maintenance target.
-pub const MAX_CONFIGURABLE_COMMITTED_POPULATION_ROWS: u64 = 1_048_576;
+/// Must comfortably exceed real analytical fact-table sizes: below this,
+/// `collect_committed_table_population` gives up mid-scan and records
+/// `Unknown`, which the optimizer treats identically to "no stats at all"
+/// (falling back to `CostWeights::unknown_default_rows`) -- silently
+/// disabling cardinality estimation for exactly the tables where it matters
+/// most.
+pub const MAX_CONFIGURABLE_COMMITTED_POPULATION_ROWS: u64 = 50_000_000;
 /// Maximum exact population per side considered by one join-cardinality estimate.
 pub const MAX_JOIN_ESTIMATE_ROWS: u64 = 16_384;
 /// Maximum encoded row bytes read across both sides of one join estimate.
