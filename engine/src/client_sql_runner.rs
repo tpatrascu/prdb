@@ -23,11 +23,16 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutocommitOutcome {
     Completed,
     ResultLost,
-    Failed,
+    /// Aborted for a reason other than a write-write conflict. Carries the
+    /// server's `reason_code` (e.g. "query_error", "worker_failure",
+    /// "resource_limit", "internal_error") when the terminal event provided
+    /// one; empty when it came from a `PackageTerminal` event, whose wire
+    /// format has no reason code to carry.
+    Failed(String),
     /// Aborted specifically due to an optimistic-concurrency write-write
     /// conflict. `run_autocommit_sql`/`run_autocommit_sql_with_timing` retry
     /// this outcome internally up to `MAX_CONFLICT_ATTEMPTS` times, so
@@ -286,7 +291,7 @@ pub(crate) fn drain_to_terminal(
                 return Ok(match state {
                     ClientV2PackageState::Completed if result_lost => AutocommitOutcome::ResultLost,
                     ClientV2PackageState::Completed => AutocommitOutcome::Completed,
-                    ClientV2PackageState::Failed => AutocommitOutcome::Failed,
+                    ClientV2PackageState::Failed => AutocommitOutcome::Failed(String::new()),
                     _ => AutocommitOutcome::Unknown,
                 });
             }
@@ -296,7 +301,7 @@ pub(crate) fn drain_to_terminal(
                     TerminalOutcome::Aborted if terminal.reason_code == "conflict" => {
                         AutocommitOutcome::Conflict
                     }
-                    TerminalOutcome::Aborted => AutocommitOutcome::Failed,
+                    TerminalOutcome::Aborted => AutocommitOutcome::Failed(terminal.reason_code),
                     TerminalOutcome::Unknown => AutocommitOutcome::Unknown,
                 });
             }

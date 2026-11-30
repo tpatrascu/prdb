@@ -739,6 +739,7 @@ static int32_t sql_run_internal(
     int is_ordered_row_select = 0;
     int is_ordered_select = 0;
     int ordered_join_needs_latch = 0;
+    int fallback_to_unified = 0;
     uint32_t parameter_count = 0;
     uint32_t declared_count = 0;
     uint64_t allocated_heap_bytes = 0;
@@ -941,6 +942,19 @@ static int32_t sql_run_internal(
             PRDB_SDK_SQL_MAX_RELATION_COLUMNS, cell_scratch,
             PRDB_SDK_SQL_MAX_RELATION_COLUMNS, materialized_bytes,
             SQL_DISPATCH_BATCH_BYTES, write_group_sqlr_tuple, &result);
+    }
+    /* The fixed-capacity GROUP BY fast path (PRDB_SDK_SQL_GROUP_MAX_ROWS /
+     * SQL_EXEC_V7_MAX_SCAN_PAGES) can't hold every row volume this grammar
+     * shape matches; retry the same statement on the unbounded,
+     * optimizer-backed path instead of surfacing a spurious failure for a
+     * query that the general path handles fine. */
+    if ((is_grouped || is_single_grouped) &&
+        (status == PRDB_SDK_SQL_EXEC_MATERIALIZATION_LIMIT ||
+         status == PRDB_SDK_SQL_EXEC_REQUEST_LIMIT)) {
+        fallback_to_unified = 1;
+    }
+    if (fallback_to_unified) {
+        /* fallthrough */
     } else if (is_single_key_join) {
         status = prdb_sdk_sql_execute_inner_join_v1(
             host, schema, schema_len, sql, sql_len, NULL, 0,
@@ -1169,7 +1183,11 @@ static int32_t sql_run_internal(
                 PRDB_SDK_SQL_MAX_RELATION_COLUMNS, write_sqlr_row, &result);
         }
     }
-    if (status != PRDB_SDK_SQL_EXEC_OK) {
+    if (fallback_to_unified) {
+        /* Not a latched failure (see above): status is left as-is so the
+         * cleanup below frees this path's buffers without touching
+         * host->statement_failure, and the retry happens after cleanup. */
+    } else if (status != PRDB_SDK_SQL_EXEC_OK) {
         status = PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR;
     } else {
         status = PRDB_SDK_SQL_DISPATCH_OK;
@@ -1205,6 +1223,11 @@ cleanup:
     free(planner_columns);
     free(executor_columns);
     free(cell_scratch);
+    if (fallback_to_unified) {
+        return prdb_sql_execute_unified_v1(host, schema, schema_len, sql,
+                                           sql_len, parameters,
+                                           parameters_len);
+    }
     return status;
 }
 

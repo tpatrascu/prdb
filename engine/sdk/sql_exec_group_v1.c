@@ -840,6 +840,18 @@ static int32_t execute_group_internal(
         if (status != PRDB_SDK_EXECUTOR_OK || cancelled)
             final_status = PRDB_SDK_SQL_EXEC_EXECUTOR_ERROR;
     }
+    /* MATERIALIZATION_LIMIT/REQUEST_LIMIT mean this fixed-capacity fast path
+     * (bounded by PRDB_SDK_SQL_GROUP_MAX_ROWS / SQL_EXEC_V7_MAX_SCAN_PAGES)
+     * cannot hold this statement's row volume -- not a genuine statement
+     * error. Returning it through fail_statement would latch the invocation
+     * as failed via host->statement_failure before the dispatcher gets a
+     * chance to retry the same statement on the unbounded, optimizer-backed
+     * path, so (like PRDB_SDK_SQL_EXEC_UNSUPPORTED elsewhere in this
+     * dispatch cascade) it must be returned as a plain status, not latched. */
+    if (final_status == PRDB_SDK_SQL_EXEC_MATERIALIZATION_LIMIT ||
+        final_status == PRDB_SDK_SQL_EXEC_REQUEST_LIMIT) {
+        return final_status;
+    }
     if (final_status != PRDB_SDK_SQL_EXEC_OK) {
         return fail_statement(host_v3, final_status);
     }

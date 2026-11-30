@@ -1437,7 +1437,10 @@ fn autocommit_result(
     match outcome {
         Ok(AutocommitOutcome::Completed) => Ok(()),
         Ok(AutocommitOutcome::ResultLost) => Err("package result was lost".to_owned()),
-        Ok(AutocommitOutcome::Failed) => Err("package failed".to_owned()),
+        Ok(AutocommitOutcome::Failed(reason)) if reason.is_empty() => {
+            Err("package failed".to_owned())
+        }
+        Ok(AutocommitOutcome::Failed(reason)) => Err(format!("package failed: {reason}")),
         Ok(AutocommitOutcome::Conflict) => {
             Err("package failed: conflict (exhausted retries)".to_owned())
         }

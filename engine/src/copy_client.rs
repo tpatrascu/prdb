@@ -247,7 +247,7 @@ pub fn run_copy_chunk_observed(
                         Ok(AutocommitOutcome::Completed) => "committed",
                         Ok(AutocommitOutcome::ResultLost) => "result_lost",
                         Ok(AutocommitOutcome::Conflict) => "conflict",
-                        Ok(AutocommitOutcome::Failed) => "failed",
+                        Ok(AutocommitOutcome::Failed(_)) => "failed",
                         Ok(AutocommitOutcome::Unknown) => "unknown",
                         Err(_) if invocation_id.is_none() => "upload_error",
                         Err(_) => "start_or_drain_error",

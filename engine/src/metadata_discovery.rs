@@ -17,7 +17,14 @@ pub const EXECUTOR_SCAN_CURSOR_TOKEN_KIND: u8 = 7;
 pub const EXECUTOR_ROW_HANDLE_TOKEN_KIND: u8 = 8;
 pub const PLANNING_TABLE_HANDLE_TOKEN_KIND: u8 = 9;
 pub const MAX_RELATION_HANDLES: usize = 256;
-pub const MAX_EXECUTOR_ROW_HANDLES: usize = 1_048_576;
+/// Bounds `used_row_tokens`/`used_scan_tokens` (`HashSet<[u8; 16]>`) for the
+/// life of one invocation. A full-table OLAP scan issues one handle per row
+/// examined even when it never mutates or re-references them (e.g. a plain
+/// aggregate), so this must cover a full fact-table scan, not just bounded
+/// metadata/row discovery paging. 16 MiB-rows bounds worst-case memory for
+/// the handle set itself to roughly 16_777_216 * 16 bytes = 256 MiB, well
+/// within a large-analytical profile's multi-GiB memory budget.
+pub const MAX_EXECUTOR_ROW_HANDLES: usize = 16_777_216;
 pub const MAX_EXECUTOR_BATCH_CANDIDATES: usize = 1024;
 
 /// One relation admitted by schema usage and a data grant.
