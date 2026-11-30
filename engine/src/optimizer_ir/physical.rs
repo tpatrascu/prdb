@@ -181,12 +181,38 @@ pub enum PhysicalOp {
     },
 }
 
+pub const PHYSICAL_PLAN_FLAG_HAS_COSTS: u8 = 0x01;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PhysicalNodeCost {
+    pub est_rows_bits: u64,
+    pub est_cost_bits: u64,
+}
+
+impl PhysicalNodeCost {
+    pub fn new(est_rows: f64, est_cost: f64) -> Self {
+        Self {
+            est_rows_bits: est_rows.to_bits(),
+            est_cost_bits: est_cost.to_bits(),
+        }
+    }
+
+    pub fn est_rows(&self) -> f64 {
+        f64::from_bits(self.est_rows_bits)
+    }
+
+    pub fn est_cost(&self) -> f64 {
+        f64::from_bits(self.est_cost_bits)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PhysicalPlan {
     pub schema_name: String,
     pub schema_id: [u8; 16],
     pub schema_version: u64,
     pub root: PhysicalOp,
+    pub node_costs: Vec<PhysicalNodeCost>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -220,15 +246,30 @@ impl From<ExprError> for PlanError {
 
 pub fn encode_physical_plan(plan: &PhysicalPlan) -> Result<Vec<u8>, PlanError> {
     validate_physical_plan(plan)?;
+    let has_costs = !plan.node_costs.is_empty();
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&OPTIMIZER_RESPONSE_VERSION.to_be_bytes());
     out.push(OPTIMIZER_UNIFIED_PLAN_KIND);
-    out.push(0);
+    out.push(if has_costs {
+        PHYSICAL_PLAN_FLAG_HAS_COSTS
+    } else {
+        0
+    });
     put_identifier(&mut out, &plan.schema_name)?;
     out.extend_from_slice(&plan.schema_id);
     out.extend_from_slice(&plan.schema_version.to_be_bytes());
     let mut nodes = 0usize;
     encode_physical_op(&plan.root, &mut out, &mut nodes, 1)?;
+    if has_costs {
+        if plan.node_costs.len() != nodes {
+            return Err(PlanError::InvalidEncoding);
+        }
+        out.extend_from_slice(&(nodes as u16).to_be_bytes());
+        for cost in &plan.node_costs {
+            out.extend_from_slice(&cost.est_rows_bits.to_be_bytes());
+            out.extend_from_slice(&cost.est_cost_bits.to_be_bytes());
+        }
+    }
     if out.len() > MAX_UNIFIED_PLAN_BYTES {
         return Err(PlanError::TooLarge);
     }
@@ -637,8 +678,8 @@ pub fn decode_physical_plan(bytes: &[u8]) -> Result<PhysicalPlan, PlanError> {
         return Err(PlanError::UnsupportedVersion(version));
     }
     let kind = reader.u8()?;
-    let reserved = reader.u8()?;
-    if kind != OPTIMIZER_UNIFIED_PLAN_KIND || reserved != 0 {
+    let flags = reader.u8()?;
+    if kind != OPTIMIZER_UNIFIED_PLAN_KIND || (flags & !PHYSICAL_PLAN_FLAG_HAS_COSTS) != 0 {
         return Err(PlanError::InvalidEncoding);
     }
     let schema_name = reader.identifier()?;
@@ -649,6 +690,22 @@ pub fn decode_physical_plan(bytes: &[u8]) -> Result<PhysicalPlan, PlanError> {
     let schema_version = reader.u64()?;
     let mut nodes = 0usize;
     let root = decode_physical_op(&mut reader, &mut nodes, 1)?;
+    let mut node_costs = Vec::new();
+    if (flags & PHYSICAL_PLAN_FLAG_HAS_COSTS) != 0 {
+        let count = usize::from(reader.u16()?);
+        if count != nodes {
+            return Err(PlanError::InvalidEncoding);
+        }
+        node_costs.reserve(count);
+        for _ in 0..count {
+            let est_rows_bits = reader.u64()?;
+            let est_cost_bits = reader.u64()?;
+            node_costs.push(PhysicalNodeCost {
+                est_rows_bits,
+                est_cost_bits,
+            });
+        }
+    }
     if reader.offset != bytes.len() {
         return Err(PlanError::TrailingBytes);
     }
@@ -657,6 +714,7 @@ pub fn decode_physical_plan(bytes: &[u8]) -> Result<PhysicalPlan, PlanError> {
         schema_id,
         schema_version,
         root,
+        node_costs,
     };
     validate_physical_plan(&plan)?;
     Ok(plan)

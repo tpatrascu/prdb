@@ -427,3 +427,161 @@ fn unknown_stats_large_budget_sets_allow_spill_on_sort() {
         }
     ));
 }
+
+#[test]
+fn tpch_q13_ordered_join_group_limit_picks_stream_agg_and_inlj() {
+    let mut orders = test_relation("h_orders", 2);
+    orders.unique_access_paths.push(AuthorizedUniqueAccessPath {
+        index_id: [0xA1; 16],
+        column_ids: vec![orders.relation.columns[0].column_id],
+    });
+    let mut lineitem = test_relation("lineitem", 3);
+    lineitem.range_access_paths.push(AuthorizedRangeAccessPath {
+        index_id: [0xB2; 16],
+        column_ids: vec![lineitem.relation.columns[0].column_id],
+    });
+    let req = LogicalRequest {
+        schema_name: "bench".to_owned(),
+        root: LogicalOp::Limit {
+            count: 20,
+            input: Box::new(LogicalOp::Sort {
+                order_by: vec![OrderItem {
+                    target: OrderTarget::Column(ColumnRef {
+                        relation_index: 0,
+                        column_name: "id".to_owned(),
+                    }),
+                    descending: false,
+                    nulls_first: false,
+                }],
+                input: Box::new(LogicalOp::Aggregate {
+                    group_keys: vec![ColumnRef {
+                        relation_index: 0,
+                        column_name: "id".to_owned(),
+                    }],
+                    aggregates: vec![crate::optimizer_ir::logical::AggregateSpec {
+                        kind: crate::optimizer_ir::logical::AggregateKind::CountStar,
+                        arg: None,
+                    }],
+                    having: None,
+                    input: Box::new(LogicalOp::Join {
+                        join_type: JoinType::Inner,
+                        eq_keys: vec![(
+                            ColumnRef {
+                                relation_index: 0,
+                                column_name: "id".to_owned(),
+                            },
+                            ColumnRef {
+                                relation_index: 1,
+                                column_name: "id".to_owned(),
+                            },
+                        )],
+                        residual: None,
+                        left: Box::new(LogicalOp::Scan {
+                            relation_index: 0,
+                            relation_name: "h_orders".to_owned(),
+                        }),
+                        right: Box::new(LogicalOp::Scan {
+                            relation_index: 1,
+                            relation_name: "lineitem".to_owned(),
+                        }),
+                    }),
+                }),
+            }),
+        },
+    };
+    let mut stats = StatsCatalog::default();
+    stats.relations.insert(
+        0,
+        AuthorizedRelationStats {
+            visible_rows: 122_016,
+            is_exact: true,
+            avg_authorized_row_bytes: 64,
+            columns: Vec::new(),
+        },
+    );
+    stats.relations.insert(
+        1,
+        AuthorizedRelationStats {
+            visible_rows: 488_064,
+            is_exact: true,
+            avg_authorized_row_bytes: 128,
+            columns: Vec::new(),
+        },
+    );
+    let bound = bind_logical_request(&req, &[Some(orders), Some(lineitem)]).unwrap();
+    let plan = optimize_bound_request(&bound, &stats, &CostWeights::default()).unwrap();
+    let PhysicalOp::Limit { count: 20, input } = &plan.root else {
+        panic!("expected Limit(20), got {:?}", plan.root);
+    };
+    let PhysicalOp::StreamAggregate { input: agg_in, .. } = input.as_ref() else {
+        panic!("expected StreamAggregate, got {:?}", input);
+    };
+    let PhysicalOp::IndexNestedLoopJoin { outer, .. } = agg_in.as_ref() else {
+        panic!("expected IndexNestedLoopJoin, got {:?}", agg_in);
+    };
+    assert!(matches!(
+        outer.as_ref(),
+        PhysicalOp::IndexOrderedScan {
+            limit_hint: Some(20),
+            ..
+        }
+    ));
+    assert_eq!(plan.node_costs.len(), 4);
+    let encoded = crate::optimizer_ir::encode_physical_plan(&plan).unwrap();
+    let decoded = crate::optimizer_ir::decode_physical_plan(&encoded).unwrap();
+    assert_eq!(plan, decoded);
+}
+
+#[test]
+fn filter_over_inner_join_pushes_single_table_predicates_below_join() {
+    let mut t1 = test_relation("t1", 2);
+    t1.unique_access_paths.push(AuthorizedUniqueAccessPath {
+        index_id: [0xC1; 16],
+        column_ids: vec![t1.relation.columns[0].column_id],
+    });
+    let t2 = test_relation("t2", 2);
+    let req = LogicalRequest {
+        schema_name: "app".to_owned(),
+        root: LogicalOp::Filter {
+            predicate: Expr::Compare {
+                op: Comparison::Equal,
+                left: Box::new(Expr::Column(ColumnRef {
+                    relation_index: 0,
+                    column_name: "id".to_owned(),
+                })),
+                right: Box::new(Expr::Integer(42)),
+            },
+            input: Box::new(LogicalOp::Join {
+                join_type: JoinType::Inner,
+                eq_keys: vec![(
+                    ColumnRef {
+                        relation_index: 0,
+                        column_name: "id".to_owned(),
+                    },
+                    ColumnRef {
+                        relation_index: 1,
+                        column_name: "id".to_owned(),
+                    },
+                )],
+                residual: None,
+                left: Box::new(LogicalOp::Scan {
+                    relation_index: 0,
+                    relation_name: "t1".to_owned(),
+                }),
+                right: Box::new(LogicalOp::Scan {
+                    relation_index: 1,
+                    relation_name: "t2".to_owned(),
+                }),
+            }),
+        },
+    };
+    let bound = bind_logical_request(&req, &[Some(t1), Some(t2)]).unwrap();
+    let plan =
+        optimize_bound_request(&bound, &StatsCatalog::default(), &CostWeights::default()).unwrap();
+    let outer = match &plan.root {
+        PhysicalOp::IndexNestedLoopJoin { outer, .. } => outer.as_ref(),
+        PhysicalOp::HashJoin { left, .. } => left.as_ref(),
+        other => panic!("expected join with pushed-down filter, got {other:?}"),
+    };
+    assert!(matches!(outer, PhysicalOp::IndexPointScan { .. }));
+}

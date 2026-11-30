@@ -209,6 +209,7 @@ mod tests {
                     scan_columns: vec![test_column()],
                 }),
             },
+            node_costs: Vec::new(),
         };
         encode_physical_plan(&plan).unwrap()
     }
@@ -228,6 +229,7 @@ mod tests {
                     }),
                 }),
             },
+            node_costs: Vec::new(),
         };
         encode_physical_plan(&plan).unwrap()
     }
@@ -251,6 +253,7 @@ mod tests {
                     }),
                 }),
             },
+            node_costs: Vec::new(),
         };
         encode_physical_plan(&plan).unwrap()
     }

@@ -10,7 +10,7 @@ use crate::optimizer_ir::bind::{
 use crate::optimizer_ir::expr::{BoundColumn, BoundExpr, Comparison};
 use crate::optimizer_ir::logical::JoinType;
 use crate::optimizer_ir::physical::{
-    BoundAggregateSpec, IndexBound, PhysicalOp, PhysicalOrderItem, PhysicalPlan,
+    BoundAggregateSpec, IndexBound, PhysicalNodeCost, PhysicalOp, PhysicalOrderItem, PhysicalPlan,
     PhysicalUpdateAssignment, PlanError, RelationReference,
 };
 use crate::statistics::AuthorizedRelationStats;
@@ -26,11 +26,14 @@ pub fn optimize_bound_request(
     let mut required = HashSet::new();
     collect_root_required_columns(&req.root, &mut required);
     let (root, _) = plan_op(&req.root, &required, None, None, stats, weights)?;
+    let mut node_costs = Vec::new();
+    collect_physical_node_costs(&root, stats, weights, &mut node_costs);
     let plan = PhysicalPlan {
         schema_name: req.schema_name.clone(),
         schema_id: req.schema_id,
         schema_version: req.schema_version,
         root,
+        node_costs,
     };
     crate::optimizer_ir::validate_physical_plan(&plan)?;
     Ok(plan)
@@ -357,6 +360,87 @@ fn plan_op(
                     weights,
                 );
             }
+            // Push single-table conjuncts below Inner/Left joins so index scans
+            // and filters reduce rows before joining.
+            if let BoundLogicalOp::Join {
+                join_type,
+                left,
+                right,
+                eq_keys,
+                residual,
+            } = input.as_ref()
+                && matches!(join_type, JoinType::Inner | JoinType::Left)
+            {
+                let mut left_rels = HashSet::new();
+                let mut right_rels = HashSet::new();
+                collect_op_relation_indices(left, &mut left_rels);
+                collect_op_relation_indices(right, &mut right_rels);
+                let conjuncts = split_conjuncts(predicate);
+                let mut left_preds = Vec::new();
+                let mut right_preds = Vec::new();
+                let mut remaining = Vec::new();
+                for c in conjuncts {
+                    let mut cols = HashSet::new();
+                    collect_expr_column_ids(&c, &mut cols);
+                    if !cols.is_empty() && cols.iter().all(|(r, _)| left_rels.contains(r)) {
+                        left_preds.push(c);
+                    } else if *join_type == JoinType::Inner
+                        && !cols.is_empty()
+                        && cols.iter().all(|(r, _)| right_rels.contains(r))
+                    {
+                        right_preds.push(c);
+                    } else {
+                        remaining.push(c);
+                    }
+                }
+                if !left_preds.is_empty() || !right_preds.is_empty() {
+                    let new_left = match combine_conjuncts(left_preds) {
+                        Some(p) => Box::new(BoundLogicalOp::Filter {
+                            input: left.clone(),
+                            predicate: p,
+                        }),
+                        None => left.clone(),
+                    };
+                    let new_right = match combine_conjuncts(right_preds) {
+                        Some(p) => Box::new(BoundLogicalOp::Filter {
+                            input: right.clone(),
+                            predicate: p,
+                        }),
+                        None => right.clone(),
+                    };
+                    let pushed_join = BoundLogicalOp::Join {
+                        join_type: *join_type,
+                        left: new_left,
+                        right: new_right,
+                        eq_keys: eq_keys.clone(),
+                        residual: residual.clone(),
+                    };
+                    let (join_op, join_cost) = plan_op(
+                        &pushed_join,
+                        required,
+                        desired_order,
+                        limit_hint,
+                        stats,
+                        weights,
+                    )?;
+                    if let Some(rem) = combine_conjuncts(remaining) {
+                        let sel = estimate_expr_selectivity(&rem, stats);
+                        return Ok((
+                            PhysicalOp::Filter {
+                                input: Box::new(join_op),
+                                predicate: rem,
+                            },
+                            PlanCost {
+                                total: join_cost.total
+                                    + join_cost.estimated_rows * weights.cpu_row_weight,
+                                estimated_rows: (join_cost.estimated_rows * sel).max(1.0),
+                                ..join_cost
+                            },
+                        ));
+                    }
+                    return Ok((join_op, join_cost));
+                }
+            }
             let (child_op, child_cost) =
                 plan_op(input, required, desired_order, limit_hint, stats, weights)?;
             if let Some(true) = fold_constant_bool(predicate) {
@@ -420,6 +504,30 @@ fn plan_op(
                 eq_keys.iter().map(|(_, r)| r.column.clone()).collect();
 
             // Cost HashJoin (with adaptive spill when build side exceeds budget).
+            // For Inner joins, orient the smaller relation on the left (build side).
+            let swap_hash_sides = *join_type == JoinType::Inner
+                && right_cost.estimated_rows < left_cost.estimated_rows;
+            let (hash_left_op, hash_right_op, hash_eq_keys) = if swap_hash_sides {
+                (
+                    right_op.clone(),
+                    left_op.clone(),
+                    right_keys
+                        .iter()
+                        .cloned()
+                        .zip(left_keys.iter().cloned())
+                        .collect(),
+                )
+            } else {
+                (
+                    left_op.clone(),
+                    right_op.clone(),
+                    left_keys
+                        .iter()
+                        .cloned()
+                        .zip(right_keys.iter().cloned())
+                        .collect(),
+                )
+            };
             let build_bytes = left_cost.estimated_rows.min(right_cost.estimated_rows)
                 * left_cost
                     .estimated_row_bytes
@@ -438,13 +546,9 @@ fn plan_op(
                 .max(1.0);
             let mut best_op = PhysicalOp::HashJoin {
                 join_type: *join_type,
-                left: Box::new(left_op.clone()),
-                right: Box::new(right_op.clone()),
-                eq_keys: left_keys
-                    .iter()
-                    .cloned()
-                    .zip(right_keys.iter().cloned())
-                    .collect(),
+                left: Box::new(hash_left_op),
+                right: Box::new(hash_right_op),
+                eq_keys: hash_eq_keys,
                 residual: residual.clone(),
                 allow_spill: hash_spills,
             };
@@ -457,15 +561,27 @@ fn plan_op(
             };
 
             // Consider IndexNestedLoopJoin when right (or left for Inner join) is a base Scan with an eligible index prefix.
-            let mut inlj_candidates: Vec<(&PhysicalOp, &PlanCost, &BoundRelation, bool)> =
-                Vec::with_capacity(2);
+            // When desired_order or limit_hint is present, also try planning the outer side with (desired_order, limit_hint)
+            // because IndexNestedLoopJoin preserves the outer side's ordering.
+            let mut inlj_candidates: Vec<(PhysicalOp, PlanCost, &BoundRelation, bool)> =
+                Vec::with_capacity(4);
             if let BoundLogicalOp::Scan { relation: r_rel } = right.as_ref() {
-                inlj_candidates.push((&left_op, &left_cost, r_rel, false));
+                inlj_candidates.push((left_op.clone(), left_cost, r_rel, false));
+                if desired_order.is_some() || limit_hint.is_some() {
+                    let (lo_op, lo_cost) =
+                        plan_op(left, required, desired_order, limit_hint, stats, weights)?;
+                    inlj_candidates.push((lo_op, lo_cost, r_rel, false));
+                }
             }
             if *join_type == JoinType::Inner
                 && let BoundLogicalOp::Scan { relation: l_rel } = left.as_ref()
             {
-                inlj_candidates.push((&right_op, &right_cost, l_rel, true));
+                inlj_candidates.push((right_op.clone(), right_cost, l_rel, true));
+                if desired_order.is_some() || limit_hint.is_some() {
+                    let (ro_op, ro_cost) =
+                        plan_op(right, required, desired_order, limit_hint, stats, weights)?;
+                    inlj_candidates.push((ro_op, ro_cost, l_rel, true));
+                }
             }
             for (outer_op, outer_cost, inner_rel, use_left) in inlj_candidates {
                 if let Some((index_id, prefix_cols, matched_outer_keys)) =
@@ -481,10 +597,23 @@ fn plan_op(
                     let inlj_total = outer_cost.total
                         + batches * weights.ipc_roundtrip_weight
                         + probed_rows * weights.io_page_weight * 0.25;
-                    if inlj_total < best_cost.total {
+                    let preserves_order =
+                        desired_order.is_some_and(|ord| is_ordered_by(&outer_op, ord));
+                    // Account for avoided downstream sort cost when outer already satisfies desired_order.
+                    let effective_best_total = if preserves_order
+                        && !desired_order.is_some_and(|ord| is_ordered_by(&best_op, ord))
+                    {
+                        best_cost.total
+                            + best_cost.estimated_rows
+                                * approx_log2(best_cost.estimated_rows.max(2.0))
+                                * weights.cpu_row_weight
+                    } else {
+                        best_cost.total
+                    };
+                    if inlj_total < effective_best_total {
                         best_op = PhysicalOp::IndexNestedLoopJoin {
                             join_type: *join_type,
-                            outer: Box::new(outer_op.clone()),
+                            outer: Box::new(outer_op),
                             inner_relation: rel_ref(inner_rel),
                             inner_scan_columns: inner_scan_cols,
                             index_id,
@@ -493,6 +622,11 @@ fn plan_op(
                             residual: residual.clone(),
                         };
                         best_cost.total = inlj_total;
+                        best_cost.estimated_rows = if limit_hint.is_some() {
+                            probed_rows * 4.0
+                        } else {
+                            out_rows
+                        };
                         best_cost.ipc_roundtrips = outer_cost.ipc_roundtrips + batches;
                         best_cost.spills = outer_cost.spills;
                     }
@@ -525,21 +659,86 @@ fn plan_op(
                 } else {
                     0.0
                 };
-            Ok((
-                PhysicalOp::HashAggregate {
-                    input: Box::new(child_op),
-                    group_keys: g_cols,
-                    aggregates: p_aggs,
-                    having: having.clone(),
-                    allow_spill,
-                },
-                PlanCost {
-                    total: agg_cost,
-                    estimated_rows: (child_cost.estimated_rows * 0.2).max(1.0),
-                    spills: child_cost.spills || allow_spill,
-                    ..child_cost
-                },
-            ))
+            let mut best_op = PhysicalOp::HashAggregate {
+                input: Box::new(child_op),
+                group_keys: g_cols.clone(),
+                aggregates: p_aggs.clone(),
+                having: having.clone(),
+                allow_spill,
+            };
+            let mut best_cost = PlanCost {
+                total: agg_cost,
+                estimated_rows: (child_cost.estimated_rows * 0.2).max(1.0),
+                spills: child_cost.spills || allow_spill,
+                ..child_cost
+            };
+
+            // Consider StreamAggregate when group_keys is non-empty and the child can be
+            // produced in group_keys order (especially with LIMIT pushdown when HAVING is absent).
+            if !group_keys.is_empty() {
+                let group_order: Vec<BoundOrderItem> = group_keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| {
+                        let matching_desired = desired_order.and_then(|ord| ord.get(i)).filter(|o| {
+                            matches!(&o.target, BoundOrderTarget::Column(c) if c.column.column_id == k.column.column_id)
+                        });
+                        BoundOrderItem {
+                            target: BoundOrderTarget::Column(k.clone()),
+                            descending: matching_desired.is_some_and(|o| o.descending),
+                            nulls_first: matching_desired.is_some_and(|o| o.nulls_first),
+                        }
+                    })
+                    .collect();
+                let child_limit = if having.is_none() { limit_hint } else { None };
+                let (ord_child_op, ord_child_cost) = plan_op(
+                    input,
+                    required,
+                    Some(&group_order),
+                    child_limit,
+                    stats,
+                    weights,
+                )?;
+                if is_ordered_by(&ord_child_op, &group_order) {
+                    let stream_total = ord_child_cost.total
+                        + ord_child_cost.estimated_rows * weights.cpu_row_weight;
+                    let est_groups = child_limit
+                        .map_or((ord_child_cost.estimated_rows * 0.2).max(1.0), |lim| {
+                            f64::from(lim).min(ord_child_cost.estimated_rows.max(1.0))
+                        });
+                    let saves_sort = desired_order.is_some_and(|ord| {
+                        ord.len() <= group_order.len()
+                            && ord
+                                .iter()
+                                .zip(group_order.iter())
+                                .all(|(a, b)| a.target == b.target && a.descending == b.descending)
+                    });
+                    let effective_hash_total = if saves_sort {
+                        best_cost.total
+                            + best_cost.estimated_rows
+                                * approx_log2(best_cost.estimated_rows.max(2.0))
+                                * weights.cpu_row_weight
+                    } else {
+                        best_cost.total
+                    };
+                    if stream_total <= effective_hash_total {
+                        best_op = PhysicalOp::StreamAggregate {
+                            input: Box::new(ord_child_op),
+                            group_keys: g_cols,
+                            aggregates: p_aggs,
+                            having: having.clone(),
+                        };
+                        best_cost = PlanCost {
+                            total: stream_total,
+                            estimated_rows: est_groups,
+                            spills: ord_child_cost.spills,
+                            ..ord_child_cost
+                        };
+                    }
+                }
+            }
+
+            Ok((best_op, best_cost))
         }
         BoundLogicalOp::Delete {
             relation,
@@ -974,23 +1173,338 @@ fn find_join_index_prefix(
 }
 
 fn is_ordered_by(op: &PhysicalOp, order_by: &[BoundOrderItem]) -> bool {
-    if order_by.len() != 1 {
-        return false;
+    if order_by.is_empty() {
+        return true;
     }
-    let BoundOrderTarget::Column(target) = &order_by[0].target else {
-        return false;
-    };
     match op {
         PhysicalOp::IndexOrderedScan {
             order_columns,
             descending,
             ..
-        } => order_columns.first() == Some(&target.column) && *descending == order_by[0].descending,
+        } => {
+            if order_by.len() != 1 {
+                return false;
+            }
+            let BoundOrderTarget::Column(target) = &order_by[0].target else {
+                return false;
+            };
+            order_columns.first() == Some(&target.column) && *descending == order_by[0].descending
+        }
+        PhysicalOp::StreamAggregate {
+            input, group_keys, ..
+        } if order_by.len() <= group_keys.len()
+            && order_by.iter().zip(group_keys.iter()).all(|(o, gk)| {
+                matches!(&o.target, BoundOrderTarget::Column(c) if c.column.column_id == gk.column_id)
+            }) =>
+        {
+            is_ordered_by(input, order_by)
+        }
+        PhysicalOp::IndexNestedLoopJoin { outer, .. } => is_ordered_by(outer, order_by),
         PhysicalOp::Filter { input, .. } | PhysicalOp::Project { input, .. } => {
             is_ordered_by(input, order_by)
         }
         _ => false,
     }
+}
+
+fn collect_op_relation_indices(op: &BoundLogicalOp, out: &mut HashSet<u16>) {
+    match op {
+        BoundLogicalOp::Scan { relation }
+        | BoundLogicalOp::Delete { relation, .. }
+        | BoundLogicalOp::Update { relation, .. } => {
+            out.insert(relation.relation_index);
+        }
+        BoundLogicalOp::Filter { input, .. }
+        | BoundLogicalOp::Project { input, .. }
+        | BoundLogicalOp::Aggregate { input, .. }
+        | BoundLogicalOp::Sort { input, .. }
+        | BoundLogicalOp::Limit { input, .. } => collect_op_relation_indices(input, out),
+        BoundLogicalOp::Join { left, right, .. } => {
+            collect_op_relation_indices(left, out);
+            collect_op_relation_indices(right, out);
+        }
+    }
+}
+
+fn collect_physical_node_costs(
+    op: &PhysicalOp,
+    stats: &StatsCatalog,
+    weights: &CostWeights,
+    out: &mut Vec<PhysicalNodeCost>,
+) -> PlanCost {
+    let slot = out.len();
+    out.push(PhysicalNodeCost::default());
+    let cost = match op {
+        PhysicalOp::EmptyResult { .. } => PlanCost {
+            total: 0.0,
+            estimated_rows: 0.0,
+            estimated_row_bytes: 0.0,
+            ipc_roundtrips: 0.0,
+            spills: false,
+        },
+        PhysicalOp::SeqScan { relation, .. } => {
+            let rs = stats.get(relation.relation_index);
+            let rows = rs
+                .map(|s| s.visible_rows as f64)
+                .unwrap_or(weights.unknown_default_rows);
+            let rb = rs
+                .filter(|s| s.avg_authorized_row_bytes > 0)
+                .map(|s| f64::from(s.avg_authorized_row_bytes))
+                .unwrap_or(weights.unknown_default_row_bytes);
+            let pages = ((rows * rb) / weights.page_bytes).ceil().max(1.0);
+            PlanCost {
+                total: pages * (weights.io_page_weight + weights.ipc_roundtrip_weight)
+                    + rows * weights.cpu_row_weight,
+                estimated_rows: rows,
+                estimated_row_bytes: rb,
+                ipc_roundtrips: pages,
+                spills: false,
+            }
+        }
+        PhysicalOp::IndexPointScan { relation, .. } => {
+            let rb = stats
+                .get(relation.relation_index)
+                .filter(|s| s.avg_authorized_row_bytes > 0)
+                .map(|s| f64::from(s.avg_authorized_row_bytes))
+                .unwrap_or(weights.unknown_default_row_bytes);
+            PlanCost {
+                total: weights.io_page_weight
+                    + weights.ipc_roundtrip_weight
+                    + weights.cpu_row_weight,
+                estimated_rows: 1.0,
+                estimated_row_bytes: rb,
+                ipc_roundtrips: 1.0,
+                spills: false,
+            }
+        }
+        PhysicalOp::IndexMultiPointScan {
+            relation,
+            probe_values,
+            ..
+        } => {
+            let rb = stats
+                .get(relation.relation_index)
+                .filter(|s| s.avg_authorized_row_bytes > 0)
+                .map(|s| f64::from(s.avg_authorized_row_bytes))
+                .unwrap_or(weights.unknown_default_row_bytes);
+            let rows = (probe_values.len() as f64).max(1.0);
+            PlanCost {
+                total: rows * weights.io_page_weight * 0.5
+                    + weights.ipc_roundtrip_weight
+                    + rows * weights.cpu_row_weight,
+                estimated_rows: rows,
+                estimated_row_bytes: rb,
+                ipc_roundtrips: 1.0,
+                spills: false,
+            }
+        }
+        PhysicalOp::IndexRangeScan {
+            relation,
+            lower,
+            upper,
+            ..
+        } => {
+            let rs = stats.get(relation.relation_index);
+            let base_rows = rs
+                .map(|s| s.visible_rows as f64)
+                .unwrap_or(weights.unknown_default_rows);
+            let rb = rs
+                .filter(|s| s.avg_authorized_row_bytes > 0)
+                .map(|s| f64::from(s.avg_authorized_row_bytes))
+                .unwrap_or(weights.unknown_default_row_bytes);
+            let sel = if lower.is_some() && upper.is_some() {
+                0.05
+            } else {
+                0.25
+            };
+            let rows = (base_rows * sel).max(1.0);
+            let pages = ((rows * rb) / weights.page_bytes).ceil().max(1.0);
+            PlanCost {
+                total: pages * weights.io_page_weight
+                    + weights.ipc_roundtrip_weight
+                    + rows * weights.cpu_row_weight,
+                estimated_rows: rows,
+                estimated_row_bytes: rb,
+                ipc_roundtrips: 1.0,
+                spills: false,
+            }
+        }
+        PhysicalOp::IndexOrderedScan {
+            relation,
+            limit_hint,
+            ..
+        } => {
+            let rs = stats.get(relation.relation_index);
+            let base_rows = rs
+                .map(|s| s.visible_rows as f64)
+                .unwrap_or(weights.unknown_default_rows);
+            let rb = rs
+                .filter(|s| s.avg_authorized_row_bytes > 0)
+                .map(|s| f64::from(s.avg_authorized_row_bytes))
+                .unwrap_or(weights.unknown_default_row_bytes);
+            let rows = limit_hint.map_or(base_rows, |l| base_rows.min(f64::from(l)));
+            let pages = ((rows * rb) / weights.page_bytes).ceil().max(1.0);
+            PlanCost {
+                total: pages * (weights.io_page_weight + weights.ipc_roundtrip_weight)
+                    + rows * weights.cpu_row_weight,
+                estimated_rows: rows,
+                estimated_row_bytes: rb,
+                ipc_roundtrips: pages,
+                spills: false,
+            }
+        }
+        PhysicalOp::CoveringIndexScan { relation, .. } => {
+            let rs = stats.get(relation.relation_index);
+            let rows = rs
+                .map(|s| s.visible_rows as f64)
+                .unwrap_or(weights.unknown_default_rows);
+            let rb = rs
+                .filter(|s| s.avg_authorized_row_bytes > 0)
+                .map(|s| f64::from(s.avg_authorized_row_bytes))
+                .unwrap_or(weights.unknown_default_row_bytes);
+            let pages = (((rows * rb) / weights.page_bytes) * 0.4).ceil().max(1.0);
+            PlanCost {
+                total: pages * (weights.io_page_weight + weights.ipc_roundtrip_weight)
+                    + rows * weights.cpu_row_weight,
+                estimated_rows: rows,
+                estimated_row_bytes: rb,
+                ipc_roundtrips: pages,
+                spills: false,
+            }
+        }
+        PhysicalOp::Filter { input, predicate } => {
+            let c = collect_physical_node_costs(input, stats, weights, out);
+            let sel = estimate_expr_selectivity(predicate, stats);
+            PlanCost {
+                total: c.total + c.estimated_rows * weights.cpu_row_weight,
+                estimated_rows: (c.estimated_rows * sel).max(1.0),
+                ..c
+            }
+        }
+        PhysicalOp::Project { input, .. } => {
+            collect_physical_node_costs(input, stats, weights, out)
+        }
+        PhysicalOp::Limit { input, count } => {
+            let c = collect_physical_node_costs(input, stats, weights, out);
+            PlanCost {
+                estimated_rows: c.estimated_rows.min(f64::from(*count)),
+                ..c
+            }
+        }
+        PhysicalOp::TopNHeap { input, limit, .. } => {
+            let c = collect_physical_node_costs(input, stats, weights, out);
+            PlanCost {
+                total: c.total + c.estimated_rows * weights.cpu_row_weight,
+                estimated_rows: c.estimated_rows.min(f64::from(*limit)),
+                ..c
+            }
+        }
+        PhysicalOp::Sort {
+            input, allow_spill, ..
+        } => {
+            let c = collect_physical_node_costs(input, stats, weights, out);
+            let total_bytes = c.estimated_rows * c.estimated_row_bytes;
+            let sort_cpu =
+                c.estimated_rows * approx_log2(c.estimated_rows.max(2.0)) * weights.cpu_row_weight;
+            let spill_cost = if *allow_spill {
+                total_bytes * weights.spill_byte_weight
+            } else {
+                0.0
+            };
+            PlanCost {
+                total: c.total + sort_cpu + spill_cost,
+                spills: c.spills || *allow_spill,
+                ..c
+            }
+        }
+        PhysicalOp::HashJoin {
+            left,
+            right,
+            allow_spill,
+            ..
+        } => {
+            let lc = collect_physical_node_costs(left, stats, weights, out);
+            let rc = collect_physical_node_costs(right, stats, weights, out);
+            let build_bytes = lc.estimated_rows * lc.estimated_row_bytes;
+            let spill_cost = if *allow_spill {
+                build_bytes * weights.spill_byte_weight
+            } else {
+                0.0
+            };
+            PlanCost {
+                total: lc.total
+                    + rc.total
+                    + (lc.estimated_rows + rc.estimated_rows) * weights.cpu_row_weight
+                    + spill_cost,
+                estimated_rows: (lc.estimated_rows.max(1.0) * rc.estimated_rows.max(1.0))
+                    .sqrt()
+                    .max(1.0),
+                estimated_row_bytes: lc.estimated_row_bytes + rc.estimated_row_bytes,
+                ipc_roundtrips: lc.ipc_roundtrips + rc.ipc_roundtrips,
+                spills: lc.spills || rc.spills || *allow_spill,
+            }
+        }
+        PhysicalOp::MergeJoin { left, right, .. } => {
+            let lc = collect_physical_node_costs(left, stats, weights, out);
+            let rc = collect_physical_node_costs(right, stats, weights, out);
+            PlanCost {
+                total: lc.total
+                    + rc.total
+                    + (lc.estimated_rows + rc.estimated_rows) * weights.cpu_row_weight,
+                estimated_rows: (lc.estimated_rows.max(1.0) * rc.estimated_rows.max(1.0))
+                    .sqrt()
+                    .max(1.0),
+                estimated_row_bytes: lc.estimated_row_bytes + rc.estimated_row_bytes,
+                ipc_roundtrips: lc.ipc_roundtrips + rc.ipc_roundtrips,
+                spills: lc.spills || rc.spills,
+            }
+        }
+        PhysicalOp::IndexNestedLoopJoin { outer, .. } => {
+            let oc = collect_physical_node_costs(outer, stats, weights, out);
+            let batches = (oc.estimated_rows / weights.index_probe_batch_size)
+                .ceil()
+                .max(1.0);
+            PlanCost {
+                total: oc.total
+                    + batches * weights.ipc_roundtrip_weight
+                    + oc.estimated_rows * weights.io_page_weight * 0.25,
+                estimated_rows: (oc.estimated_rows * 4.0).max(1.0),
+                estimated_row_bytes: oc.estimated_row_bytes * 2.0,
+                ipc_roundtrips: oc.ipc_roundtrips + batches,
+                spills: oc.spills,
+            }
+        }
+        PhysicalOp::HashAggregate {
+            input, allow_spill, ..
+        } => {
+            let c = collect_physical_node_costs(input, stats, weights, out);
+            let total_bytes = c.estimated_rows * c.estimated_row_bytes;
+            let spill_cost = if *allow_spill {
+                total_bytes * weights.spill_byte_weight
+            } else {
+                0.0
+            };
+            PlanCost {
+                total: c.total + c.estimated_rows * weights.cpu_row_weight + spill_cost,
+                estimated_rows: (c.estimated_rows * 0.2).max(1.0),
+                spills: c.spills || *allow_spill,
+                ..c
+            }
+        }
+        PhysicalOp::StreamAggregate { input, .. } => {
+            let c = collect_physical_node_costs(input, stats, weights, out);
+            PlanCost {
+                total: c.total + c.estimated_rows * weights.cpu_row_weight,
+                estimated_rows: (c.estimated_rows * 0.25).max(1.0),
+                ..c
+            }
+        }
+        PhysicalOp::Delete { input, .. } | PhysicalOp::Update { input, .. } => {
+            collect_physical_node_costs(input, stats, weights, out)
+        }
+    };
+    out[slot] = PhysicalNodeCost::new(cost.estimated_rows, cost.total);
+    cost
 }
 
 fn estimate_range_col_selectivity(

@@ -258,6 +258,21 @@ impl PlannerMetadataConnection<'_, '_> {
         handle: &PlanningTableHandle,
         column_ids: &[[u8; 16]],
     ) -> Result<AuthorizedScanEstimate, TransactionError> {
+        let limit = self
+            .transaction
+            .coordination
+            .max_planner_estimate_candidates;
+        self.estimate_scan_bounded(handle, column_ids, limit)
+    }
+
+    /// Bounded variant of `estimate_scan` used by latency-sensitive batched
+    /// optimizer planning when no persisted population record exists yet.
+    pub fn estimate_scan_bounded(
+        &mut self,
+        handle: &PlanningTableHandle,
+        column_ids: &[[u8; 16]],
+        max_candidates: usize,
+    ) -> Result<AuthorizedScanEstimate, TransactionError> {
         let description = self.describe_relation(handle)?;
         if self
             .handles
@@ -333,7 +348,8 @@ impl PlannerMetadataConnection<'_, '_> {
         let candidate_limit = self
             .transaction
             .coordination
-            .max_planner_estimate_candidates;
+            .max_planner_estimate_candidates
+            .min(max_candidates);
         let transaction = &mut *self.transaction;
         let exact_summary = cached_exact_estimate(
             &mut self.summary_estimates,
@@ -647,6 +663,40 @@ impl PlannerMetadataConnection<'_, '_> {
                 .insert(cache_key, (write_generation, estimate));
         }
         Ok(estimate)
+    }
+
+    /// O(1) committed visible row count from the persisted population record
+    /// when policies unconditionally allow all rows and the transaction overlay
+    /// is empty. Returns `Ok(None)` without scanning any table rows otherwise.
+    pub fn fast_committed_population(
+        &mut self,
+        handle: &PlanningTableHandle,
+    ) -> Result<Option<u64>, TransactionError> {
+        let description = self.describe_relation(handle)?;
+        if self
+            .handles
+            .get(&handle.token)
+            .is_some_and(|state| state.schema_name == "information_schema")
+        {
+            return Ok(None);
+        }
+        let state = self
+            .transaction
+            .load_catalog_estimate_projection(description.relation_id)?;
+        let projection = AuthorizedProjection {
+            context: &state.context,
+            grants: &state.grants,
+            policies: &state.policies,
+            checks: &state.checks,
+            policy_driving_columns: &state.policy_driving_columns,
+            dependencies: &[],
+            schema_id: state.schema.schema_id,
+            schema_version: state.schema.schema_version,
+            columns: &state.schema.columns,
+            column_ids: &state.schema.column_ids,
+        };
+        self.transaction
+            .fast_committed_population(description.relation_id, &projection)
     }
 
     pub fn close_relation(&mut self, handle: &PlanningTableHandle) -> Result<(), TransactionError> {

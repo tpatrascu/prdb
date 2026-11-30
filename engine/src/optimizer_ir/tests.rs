@@ -243,6 +243,7 @@ fn physical_plan_roundtrip_and_validation() {
         schema_name: "app".to_owned(),
         schema_id: [1; 16],
         schema_version: 10,
+        node_costs: Vec::new(),
         root: PhysicalOp::TopNHeap {
             limit: 10,
             order_by: vec![PhysicalOrderItem {

@@ -112,19 +112,65 @@ pub fn serve_optimizer_process<S: Read + Write, P: Read + Write>(
             }
             let mut stats_catalog = crate::optimizer_cost::StatsCatalog::default();
             let mut estimate_entries = Vec::new();
-            let mut estimate_positions = Vec::new();
+            let mut estimate_positions: Vec<(u16, Vec<[u8; 16]>, u32)> = Vec::new();
             let mut auth_relations = Vec::with_capacity(described.entries.len());
             for (idx, entry) in described.entries.into_iter().enumerate() {
                 let rel = entry.response.relation;
-                if rel.is_some() != entry.handle.is_some() {
+                if rel.is_none()
+                    && (entry.handle.is_some() || entry.response.visible_rows_estimate.is_some())
+                {
                     return Err(OptimizerProcessError::PlannerResponseMismatch);
                 }
-                if let Some(handle) = entry.handle {
-                    let col_ids = rel
-                        .as_ref()
-                        .and_then(|r| r.relation.columns.first().map(|c| vec![c.column_id]))
-                        .unwrap_or_default();
-                    estimate_positions.push(idx as u16);
+                if rel.is_some()
+                    && entry.handle.is_none()
+                    && entry.response.visible_rows_estimate.is_none()
+                {
+                    return Err(OptimizerProcessError::PlannerResponseMismatch);
+                }
+                let (col_ids, est_row_bytes) = rel
+                    .as_ref()
+                    .map(|r| {
+                        let ids: Vec<[u8; 16]> = r
+                            .relation
+                            .columns
+                            .iter()
+                            .take(crate::tuple::MAX_COLUMNS)
+                            .map(|c| c.column_id)
+                            .collect();
+                        let bytes: u32 = r
+                            .relation
+                            .columns
+                            .iter()
+                            .map(|c| match c.scalar_type {
+                                crate::tuple::ScalarType::Boolean => 2u32,
+                                crate::tuple::ScalarType::SmallInt => 4,
+                                crate::tuple::ScalarType::Integer
+                                | crate::tuple::ScalarType::Date => 6,
+                                crate::tuple::ScalarType::BigInt
+                                | crate::tuple::ScalarType::TimestampTz => 10,
+                                crate::tuple::ScalarType::Decimal { .. }
+                                | crate::tuple::ScalarType::Uuid => 18,
+                                crate::tuple::ScalarType::Text
+                                | crate::tuple::ScalarType::Varchar { .. }
+                                | crate::tuple::ScalarType::Bytea => 32,
+                            })
+                            .sum::<u32>()
+                            .max(16);
+                        (ids, bytes)
+                    })
+                    .unwrap_or_default();
+                if let Some(visible) = entry.response.visible_rows_estimate {
+                    stats_catalog.relations.insert(
+                        idx as u16,
+                        crate::statistics::AuthorizedRelationStats {
+                            visible_rows: visible,
+                            is_exact: true,
+                            avg_authorized_row_bytes: est_row_bytes,
+                            columns: Vec::new(),
+                        },
+                    );
+                } else if let Some(handle) = entry.handle {
+                    estimate_positions.push((idx as u16, col_ids.clone(), est_row_bytes));
                     estimate_entries.push(EstimateScanRequest {
                         handle,
                         column_ids: col_ids,
@@ -147,15 +193,49 @@ pub fn serve_optimizer_process<S: Read + Write, P: Read + Write>(
                 let estimates = EstimateScansResponse::decode(&est_resp.payload)
                     .map_err(OptimizerProcessError::PlannerPayload)?;
                 if estimates.entries.len() == estimate_positions.len() {
-                    for (rel_idx, est) in estimate_positions.into_iter().zip(estimates.entries) {
+                    for ((rel_idx, col_ids, est_row_bytes), est) in
+                        estimate_positions.into_iter().zip(estimates.entries)
+                    {
                         if let EstimateScanResponse::Exact(summary) = est {
+                            let visible = summary.visible_rows;
+                            let columns = col_ids
+                                .into_iter()
+                                .zip(summary.columns)
+                                .map(|(column_id, pop)| {
+                                    let null_fraction_ppm = if visible > 0 && pop.redacted == 0 {
+                                        Some(
+                                            ((u128::from(pop.nulls) * 1_000_000)
+                                                / u128::from(visible))
+                                            .min(1_000_000)
+                                                as u32,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let redacted_fraction_ppm = if visible > 0 {
+                                        ((u128::from(pop.redacted) * 1_000_000)
+                                            / u128::from(visible))
+                                        .min(1_000_000)
+                                            as u32
+                                    } else {
+                                        0
+                                    };
+                                    crate::statistics::AuthorizedColumnStats {
+                                        column_id,
+                                        ndv: None,
+                                        null_fraction_ppm,
+                                        redacted_fraction_ppm,
+                                        histogram: None,
+                                    }
+                                })
+                                .collect();
                             stats_catalog.relations.insert(
                                 rel_idx,
                                 crate::statistics::AuthorizedRelationStats {
-                                    visible_rows: summary.visible_rows,
+                                    visible_rows: visible,
                                     is_exact: true,
-                                    avg_authorized_row_bytes: 0,
-                                    columns: Vec::new(),
+                                    avg_authorized_row_bytes: est_row_bytes,
+                                    columns,
                                 },
                             );
                         }

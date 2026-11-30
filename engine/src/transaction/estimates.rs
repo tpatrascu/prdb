@@ -939,6 +939,14 @@ impl<'db> InvocationTransaction<'db> {
             Err(OverlayError::Aborted) => return Err(TransactionError::Aborted),
             Err(_) => return self.finish_estimate(AuthorizedScanEstimate::Unknown),
         };
+        if overlay_row_ids.is_empty()
+            && let Ok(Some(CommittedPopulationRecord::Exact { rows, .. })) = self
+                .pinned_snapshot()?
+                .committed_population_record(table_id)
+            && rows > candidate_limit as u64
+        {
+            return self.finish_estimate(AuthorizedScanEstimate::Unknown);
+        }
 
         let mut populations = vec![ColumnPopulation::default(); projection.columns.len()];
         let mut visible_rows = 0u64;
@@ -1017,6 +1025,49 @@ impl<'db> InvocationTransaction<'db> {
                 return self.finish_estimate(AuthorizedScanEstimate::Unknown);
             }
             after_row_id = Some(next_after_row_id);
+        }
+    }
+
+    pub(super) fn fast_committed_population(
+        &mut self,
+        table_id: [u8; 16],
+        projection: &AuthorizedProjection<'_>,
+    ) -> Result<Option<u64>, TransactionError> {
+        self.check_deadline()?;
+        if !valid_estimate_projection(table_id, projection) {
+            return Ok(None);
+        }
+        if let Err(error) =
+            self.capture_authority_dependencies(projection.context, projection.dependencies)
+        {
+            return if estimate_error_is_terminal(&error) {
+                Err(error)
+            } else {
+                Ok(None)
+            };
+        }
+        match estimate_population(table_id, projection) {
+            Some(EstimatePopulation::NoRows) => Ok(Some(0)),
+            Some(EstimatePopulation::AllRows) => {
+                let overlay_is_empty = match self.overlay.staged_row_count() {
+                    Ok(rows) => rows == 0,
+                    Err(OverlayError::Aborted) => return Err(TransactionError::Aborted),
+                    Err(_) => return Ok(None),
+                };
+                if !overlay_is_empty {
+                    return Ok(None);
+                }
+                match self
+                    .pinned_snapshot()?
+                    .committed_population_record(table_id)
+                    .ok()
+                    .flatten()
+                {
+                    Some(CommittedPopulationRecord::Exact { rows, .. }) => Ok(Some(rows)),
+                    _ => Ok(None),
+                }
+            }
+            None => Ok(None),
         }
     }
 

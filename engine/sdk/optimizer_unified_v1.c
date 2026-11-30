@@ -837,15 +837,32 @@ int32_t prdb_sdk_optimizer_decode_unified_plan_v1(
 
     if (!read_u16(&r, &version) || version != PRDB_OPTIMIZER_RESPONSE_VERSION ||
         !read_u8(&r, &kind) || kind != PRDB_OPTIMIZER_UNIFIED_PLAN_KIND ||
-        !read_u8(&r, &reserved) || reserved != 0 ||
+        !read_u8(&r, &reserved) || (reserved & ~0x01u) != 0 ||
         !read_ident(&r, &out->schema_name, &out->schema_name_len) ||
         !take_bytes(&r, 16, &p)) {
         return PRDB_SDK_OPTIMIZER_PLAN_INVALID_PAYLOAD;
     }
     memcpy(out->schema_id, p, 16);
     if (!read_u64(&r, &out->schema_version) ||
-        !decode_physical_node(&r, out, &out->root_index, 1) ||
-        r.offset != r.length) {
+        !decode_physical_node(&r, out, &out->root_index, 1)) {
+        return PRDB_SDK_OPTIMIZER_PLAN_INVALID_PAYLOAD;
+    }
+    if ((reserved & 0x01u) != 0) {
+        uint16_t cost_count = 0;
+        if (!read_u16(&r, &cost_count) || cost_count != out->node_count) {
+            return PRDB_SDK_OPTIMIZER_PLAN_INVALID_PAYLOAD;
+        }
+        for (uint16_t i = 0; i < cost_count; ++i) {
+            uint64_t rows_bits = 0, cost_bits = 0;
+            if (!read_u64(&r, &rows_bits) || !read_u64(&r, &cost_bits)) {
+                return PRDB_SDK_OPTIMIZER_PLAN_INVALID_PAYLOAD;
+            }
+            out->nodes[i].has_cost = 1;
+            memcpy(&out->nodes[i].est_rows, &rows_bits, sizeof(double));
+            memcpy(&out->nodes[i].est_cost, &cost_bits, sizeof(double));
+        }
+    }
+    if (r.offset != r.length) {
         return PRDB_SDK_OPTIMIZER_PLAN_INVALID_PAYLOAD;
     }
     return PRDB_SDK_OPTIMIZER_PLAN_OK;

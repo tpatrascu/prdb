@@ -157,6 +157,9 @@ typedef struct prdb_sdk_optimizer_physical_node_v1 {
     uint32_t upper_bound_prefix_len;
     const uint8_t *key_value_prefixes[8];
     uint32_t key_value_prefix_lens[8];
+    uint8_t has_cost;
+    double est_rows;
+    double est_cost;
 } prdb_sdk_optimizer_physical_node_v1;
 
 typedef struct prdb_sdk_optimizer_unified_plan_v1 {

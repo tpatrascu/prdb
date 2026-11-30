@@ -1664,14 +1664,28 @@ pub fn dispatch_planner_request(
             let mut entries = Vec::with_capacity(decoded.relations.len());
             for (schema, relation_name) in decoded.relations {
                 match connection.resolve_relation_for_plan(&schema, &relation_name)? {
-                    Some((handle, relation)) => entries.push(DescribePlanRelationBatchEntry {
-                        handle: Some(handle),
-                        response: DescribePlanRelationResponse {
-                            relation: Some(relation),
-                            proven_empty: false,
-                            visible_rows_estimate: None,
-                        },
-                    }),
+                    Some((handle, relation)) => {
+                        if let Some(rows) = connection.fast_committed_population(&handle)? {
+                            connection.close_relation(&handle)?;
+                            entries.push(DescribePlanRelationBatchEntry {
+                                handle: None,
+                                response: DescribePlanRelationResponse {
+                                    relation: Some(relation),
+                                    proven_empty: rows == 0,
+                                    visible_rows_estimate: Some(rows),
+                                },
+                            });
+                        } else {
+                            entries.push(DescribePlanRelationBatchEntry {
+                                handle: Some(handle),
+                                response: DescribePlanRelationResponse {
+                                    relation: Some(relation),
+                                    proven_empty: false,
+                                    visible_rows_estimate: None,
+                                },
+                            });
+                        }
+                    }
                     None => entries.push(DescribePlanRelationBatchEntry {
                         handle: None,
                         response: DescribePlanRelationResponse {
@@ -1688,7 +1702,8 @@ pub fn dispatch_planner_request(
             let decoded = EstimateScansRequest::decode(&request.payload)?;
             let mut entries = Vec::with_capacity(decoded.entries.len());
             for entry in decoded.entries {
-                let estimate = connection.estimate_scan(&entry.handle, &entry.column_ids)?;
+                let estimate =
+                    connection.estimate_scan_bounded(&entry.handle, &entry.column_ids, 256)?;
                 connection.close_relation(&entry.handle)?;
                 entries.push(EstimateScanResponse::from_estimate(estimate));
             }
