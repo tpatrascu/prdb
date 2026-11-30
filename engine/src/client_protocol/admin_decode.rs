@@ -1132,8 +1132,7 @@ pub fn decode_client_admin_command(
             Ok(ClientAdminCommand::PrepareTruncateTable { table_id })
         }
         Some("prepare")
-            if version == Some(1)
-                && operation.as_deref() == Some("statistics.refresh_table") =>
+            if version == Some(1) && operation.as_deref() == Some("statistics.refresh_table") =>
         {
             if operation_id.is_some() || seen.len() != 4 {
                 return Err(ClientControlError::UnknownKey);

@@ -528,8 +528,7 @@ impl StagingStore {
             || request.parameter_bytes > max_params
             || request.sql_data_bytes > max_sql_data
             || request.copy_rows_bytes > max_copy_rows
-            || (request.copy_rows_bytes != 0
-                && request.submission_kind != SubmissionKind::SqlText)
+            || (request.copy_rows_bytes != 0 && request.submission_kind != SubmissionKind::SqlText)
             || request.deadline_ms == 0
             || request.deadline_ms > max_deadline
             || request.requested_scope.is_empty()
@@ -1862,7 +1861,9 @@ mod tests {
                 b"abcd",
             )
             .unwrap();
-        staging.seal(enabled_owner, reservation.invocation_id).unwrap();
+        staging
+            .seal(enabled_owner, reservation.invocation_id)
+            .unwrap();
     }
 
     #[test]

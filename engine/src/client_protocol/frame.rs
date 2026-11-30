@@ -572,7 +572,8 @@ pub(super) fn validate_header_fields(
     let maximum = match header.kind {
         1..=3 | 6..=11 | 100 | 101 | 103 => CLIENT_MAX_CONTROL_BYTES,
         13..=18 if v2 => CLIENT_MAX_CONTROL_BYTES,
-        4 | 5
+        4
+        | 5
         | 12
         | CLIENT_SDK_LIBRARY_CHUNK_KIND
         | super::CLIENT_SQL_DATA_CHUNK_KIND
@@ -587,7 +588,8 @@ pub(super) fn validate_header_fields(
         return Err(ClientFrameError::ZeroRequestId);
     }
     match header.kind {
-        4 | 5
+        4
+        | 5
         | 12
         | CLIENT_SDK_LIBRARY_CHUNK_KIND
         | super::CLIENT_SQL_DATA_CHUNK_KIND

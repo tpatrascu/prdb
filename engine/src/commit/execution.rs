@@ -256,7 +256,8 @@ pub(super) fn commit_storage_changes_inner_unchecked(
             || index_write.key[index_write.key.len() - 16..] != index_write.row_key[16..]
             || (row_write_has_payload.is_none() && !is_index_ddl_write)
             || !unique_indexes.insert(index_write.key.as_slice())
-            || (index_write.present && row_write_has_payload.is_some_and(|has_payload| !has_payload))
+            || (index_write.present
+                && row_write_has_payload.is_some_and(|has_payload| !has_payload))
             || (!index_write.present && index_write.expected_version.is_none())
         {
             return Err(CommitError::InvalidIndex);

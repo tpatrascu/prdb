@@ -100,8 +100,8 @@ pub fn run_autocommit_sql_with_timing(
     deadline_ms: u64,
     persistent: &mut Option<PersistentAutocommitConnection>,
 ) -> Result<(AutocommitOutcome, AutocommitTiming), String> {
-    let sql_data = crate::client_sql::encode_sql_batch_data(schema, sql)
-        .map_err(|error| error.to_string())?;
+    let sql_data =
+        crate::client_sql::encode_sql_batch_data(schema, sql).map_err(|error| error.to_string())?;
     let io_timeout = Duration::from_millis(deadline_ms.max(10_000));
     let token_id = credentials.token_id;
     // Preserve one copy of the secret for however many connect attempts this
@@ -109,7 +109,8 @@ pub fn run_autocommit_sql_with_timing(
     // uncertain-outcome reconciliation connect, or more than one of those
     // across retried attempts); each connect call zeroizes whatever buffer
     // it's given, so every connect gets its own throwaway copy of this.
-    let master_secret: Zeroizing<[u8; TOKEN_SECRET_BYTES]> = Zeroizing::new(credentials.token_secret);
+    let master_secret: Zeroizing<[u8; TOKEN_SECRET_BYTES]> =
+        Zeroizing::new(credentials.token_secret);
     credentials.token_secret = [0u8; TOKEN_SECRET_BYTES];
     let mut timing = AutocommitTiming::default();
 
@@ -125,10 +126,14 @@ pub fn run_autocommit_sql_with_timing(
         Some(client) => client,
         None => {
             let mut secret_copy = *master_secret;
-            let client = SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
-                address, token_id, &mut secret_copy, io_timeout,
-            )
-            .map_err(|error| error.to_string())?;
+            let client =
+                SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
+                    address,
+                    token_id,
+                    &mut secret_copy,
+                    io_timeout,
+                )
+                .map_err(|error| error.to_string())?;
             client
         }
     };
@@ -140,19 +145,31 @@ pub fn run_autocommit_sql_with_timing(
     let outcome_result = retry_autocommit_conflict(
         MAX_CONFLICT_ATTEMPTS,
         |_attempt_number| -> Result<AutocommitOutcome, String> {
-            let mut upload =
-                client.upload_sql_text_and_seal(requested_scope, parameters, &sql_data, deadline_ms);
+            let mut upload = client.upload_sql_text_and_seal(
+                requested_scope,
+                parameters,
+                &sql_data,
+                deadline_ms,
+            );
             if was_reused && matches!(upload, Err(ClientSubmitError::Io(_))) {
                 // The held connection went stale (e.g. an idle-timeout close
                 // between calls); drop it and retry once on a fresh one.
                 let mut secret_copy = *master_secret;
-                client = SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
-                    address, token_id, &mut secret_copy, io_timeout,
-                )
-                .map_err(|error| error.to_string())?;
+                client =
+                    SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
+                        address,
+                        token_id,
+                        &mut secret_copy,
+                        io_timeout,
+                    )
+                    .map_err(|error| error.to_string())?;
                 was_reused = false;
-                upload =
-                    client.upload_sql_text_and_seal(requested_scope, parameters, &sql_data, deadline_ms);
+                upload = client.upload_sql_text_and_seal(
+                    requested_scope,
+                    parameters,
+                    &sql_data,
+                    deadline_ms,
+                );
             }
             let invocation_id = upload.map_err(|error| error.to_string())?;
             match client.start(invocation_id, receipt) {
@@ -249,9 +266,7 @@ pub(crate) fn drain_to_terminal(
                 state, result_lost, ..
             }) => {
                 return Ok(match state {
-                    ClientV2PackageState::Completed if result_lost => {
-                        AutocommitOutcome::ResultLost
-                    }
+                    ClientV2PackageState::Completed if result_lost => AutocommitOutcome::ResultLost,
                     ClientV2PackageState::Completed => AutocommitOutcome::Completed,
                     ClientV2PackageState::Failed => AutocommitOutcome::Failed,
                     _ => AutocommitOutcome::Unknown,

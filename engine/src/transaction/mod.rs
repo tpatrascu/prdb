@@ -502,7 +502,10 @@ impl<'db> InvocationTransaction<'db> {
         self.invocation_id
     }
 
-    fn commit_inner(mut self, writer_wait: &Cell<Option<Duration>>) -> Result<u64, TransactionError> {
+    fn commit_inner(
+        mut self,
+        writer_wait: &Cell<Option<Duration>>,
+    ) -> Result<u64, TransactionError> {
         if self.aborted {
             if !self.outcome_recorded {
                 record_aborted_outcome(

@@ -5,7 +5,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,7 +47,9 @@ impl Default for ProvisionConfig {
             run_dir: PathBuf::new(),
             oltp_threads: 4,
             insert_batch_size: 1000,
-            load_threads: 8,
+            load_threads: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8),
         }
     }
 }
@@ -107,7 +109,7 @@ fn print_provision_help() {
          --size-gb N                   Target database size in GB (default 5.0)\n\
          --oltp-threads N              Warehouse-count sizing input (default 4)\n\
          --insert-batch-size N         Target rows per COPY chunk for item/h_orders/lineitem (default 1000)\n\
-         --load-threads N              Concurrent connections for initial data load (default 8)"
+         --load-threads N              Concurrent connections for initial data load (default: CPU core count)"
     );
 }
 
@@ -1009,7 +1011,8 @@ fn generate_and_load_data(
             );
         }
 
-        let decimal = |coefficient: i128| InsertInput::Value(Some(ScalarValue::Decimal(coefficient)));
+        let decimal =
+            |coefficient: i128| InsertInput::Value(Some(ScalarValue::Decimal(coefficient)));
         let text = |value: String| InsertInput::Value(Some(ScalarValue::Text(value)));
         let big_int = |value: i64| InsertInput::Value(Some(ScalarValue::BigInt(value)));
 
@@ -1238,14 +1241,17 @@ fn refresh_copy_loaded_table_statistics(
             return;
         }
     };
-    let mut admin =
-        match AdminClient::connect_authenticated(*address, admin_creds.token_id, &mut admin_creds.token_secret) {
-            Ok(admin) => admin,
-            Err(e) => {
-                eprintln!("prdb-bench: failed to connect for statistics refresh: {e}");
-                return;
-            }
-        };
+    let mut admin = match AdminClient::connect_authenticated(
+        *address,
+        admin_creds.token_id,
+        &mut admin_creds.token_secret,
+    ) {
+        Ok(admin) => admin,
+        Err(e) => {
+            eprintln!("prdb-bench: failed to connect for statistics refresh: {e}");
+            return;
+        }
+    };
     for table in tables {
         if let Err(e) = admin.refresh_table_statistics("bench", table) {
             eprintln!("prdb-bench: failed to refresh statistics for bench.{table}: {e}");
@@ -1476,9 +1482,7 @@ fn main() {
             print_top_level_help();
             return;
         }
-        Some(other) => Err(format!(
-            "invalid command '{other}'; see prdb-bench --help"
-        )),
+        Some(other) => Err(format!("invalid command '{other}'; see prdb-bench --help")),
     };
     if let Err(e) = result {
         eprintln!("prdb-bench: {e}");
@@ -1860,14 +1864,14 @@ fn run_test() -> Result<(), String> {
         let rec_c = Arc::clone(&record);
 
         handles.push(thread::spawn(move || {
-            let credentials =
-                match prdb_engine::client_credentials::read_client_credentials(&creds) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("prdb-bench: failed to read micro-insert credentials: {e}");
-                        return;
-                    }
-                };
+            let credentials = match prdb_engine::client_credentials::read_client_credentials(&creds)
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("prdb-bench: failed to read micro-insert credentials: {e}");
+                    return;
+                }
+            };
             let token_id = credentials.token_id;
             let token_secret = zeroize::Zeroizing::new(credentials.token_secret);
             let scope_bytes = fs::read(&scope).unwrap_or_default();
@@ -1901,17 +1905,18 @@ fn run_test() -> Result<(), String> {
                     token_secret: *token_secret,
                 };
                 let t0 = Instant::now();
-                let outcome_and_timing = prdb_engine::client_sql_runner::run_autocommit_sql_with_timing(
-                    bench_address,
-                    call_credentials,
-                    "bench",
-                    sql.as_bytes(),
-                    &scope_bytes,
-                    &receipt_path,
-                    &mut [],
-                    60_000,
-                    &mut persistent,
-                );
+                let outcome_and_timing =
+                    prdb_engine::client_sql_runner::run_autocommit_sql_with_timing(
+                        bench_address,
+                        call_credentials,
+                        "bench",
+                        sql.as_bytes(),
+                        &scope_bytes,
+                        &receipt_path,
+                        &mut [],
+                        60_000,
+                        &mut persistent,
+                    );
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 let (outcome, timing) = match outcome_and_timing {
                     Ok((outcome, timing)) => (Ok(outcome), Some(timing)),
@@ -1948,7 +1953,9 @@ fn run_test() -> Result<(), String> {
                         entry
                             .upload_us
                             .push(timing.upload_and_seal.as_micros() as u64);
-                        entry.start_us.push(timing.start_and_drain.as_micros() as u64);
+                        entry
+                            .start_us
+                            .push(timing.start_and_drain.as_micros() as u64);
                     }
                 }
             }

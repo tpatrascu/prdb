@@ -1406,12 +1406,51 @@ int32_t prdb_sdk_sql_run_statement_v1(
             (prdb_sdk_sql_column_shape_v1 *)dispatch_calloc(
                 PRDB_SDK_SQL_MAX_RELATION_COLUMNS,
                 sizeof(*copy_executor_columns), &allocated_heap_bytes);
-        /* COPY_CHUNK_ROWS from sql_copy_exec_v1.c; this buffer is reused
-         * across the whole copy_rows_data stream, not scaled by row count. */
-        prdb_sdk_executor_insert_value_v1 *copy_insert_values =
-            (prdb_sdk_executor_insert_value_v1 *)dispatch_calloc(
-                32 * PRDB_SDK_SQL_MAX_RELATION_COLUMNS,
-                sizeof(*copy_insert_values), &allocated_heap_bytes);
+        /* The row-buffer allocation below depends on the target table's
+         * actual column count, which isn't known until we resolve it -- so
+         * probe it cheaply (reusing the planner response/column buffers
+         * already allocated above; this is a read-only metadata call, safe
+         * to make twice per invocation) before sizing copy_insert_values.
+         * prdb_sdk_sql_execute_copy_v1 resolves the relation again itself
+         * and derives its own chunk size from whatever capacity we hand it,
+         * so a stale/approximate probe (e.g. a race with concurrent DDL)
+         * degrades to a smaller chunk rather than misbehaving. */
+        prdb_sdk_executor_insert_value_v1 *copy_insert_values = NULL;
+        uint64_t copy_insert_value_capacity = 0;
+        if (copy_planner_response != NULL && copy_planner_columns != NULL) {
+            prdb_sdk_planner_relation_v1 copy_probe_relation = {0};
+            uint64_t copy_probe_response_len = 0;
+            if (prdb_sdk_planner_describe_relation_v1(
+                    host, schema, schema_len,
+                    sql + copy_statement.relation.offset,
+                    copy_statement.relation.length, copy_planner_response,
+                    SQL_DISPATCH_RESPONSE_BYTES, &copy_probe_response_len,
+                    &copy_probe_relation, sizeof(copy_probe_relation),
+                    copy_planner_columns, PRDB_SDK_SQL_MAX_RELATION_COLUMNS) ==
+                    PRDB_SDK_PLANNER_REQUEST_OK &&
+                copy_probe_relation.column_count != 0) {
+                uint64_t remaining_budget =
+                    PRDB_SDK_SQL_DISPATCH_MAX_HEAP_BYTES > allocated_heap_bytes
+                        ? PRDB_SDK_SQL_DISPATCH_MAX_HEAP_BYTES -
+                              allocated_heap_bytes
+                        : 0;
+                uint64_t max_rows_by_budget =
+                    remaining_budget / ((uint64_t)copy_probe_relation.column_count *
+                                        sizeof(*copy_insert_values));
+                uint64_t copy_chunk_rows =
+                    max_rows_by_budget < PRDB_SDK_SQL_COPY_MAX_CHUNK_ROWS
+                        ? max_rows_by_budget
+                        : PRDB_SDK_SQL_COPY_MAX_CHUNK_ROWS;
+                if (copy_chunk_rows != 0) {
+                    copy_insert_value_capacity =
+                        copy_chunk_rows * copy_probe_relation.column_count;
+                    copy_insert_values =
+                        (prdb_sdk_executor_insert_value_v1 *)dispatch_calloc(
+                            copy_insert_value_capacity,
+                            sizeof(*copy_insert_values), &allocated_heap_bytes);
+                }
+            }
+        }
         if (copy_planner_response == NULL || copy_executor_response == NULL ||
             copy_insert_request == NULL || copy_planner_columns == NULL ||
             copy_executor_columns == NULL || copy_insert_values == NULL) {
@@ -1426,7 +1465,7 @@ int32_t prdb_sdk_sql_run_statement_v1(
                 PRDB_QUERY_MAX_IPC_REQUEST_BYTES, copy_planner_columns,
                 PRDB_SDK_SQL_MAX_RELATION_COLUMNS, copy_executor_columns,
                 PRDB_SDK_SQL_MAX_RELATION_COLUMNS, copy_insert_values,
-                32 * PRDB_SDK_SQL_MAX_RELATION_COLUMNS, &copy_inserted_count);
+                (uint32_t)copy_insert_value_capacity, &copy_inserted_count);
             status = status == PRDB_SDK_SQL_EXEC_OK
                          ? PRDB_SDK_SQL_DISPATCH_OK
                          : PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR;

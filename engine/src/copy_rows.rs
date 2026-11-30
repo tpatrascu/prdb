@@ -257,8 +257,7 @@ mod tests {
         let decoded = decode_copy_rows_payload(&payload).unwrap();
         assert_eq!(decoded.column_count(), 2);
         assert_eq!(decoded.column_types(), &[4u8, 6u8]);
-        let decoded_rows: Vec<Vec<InsertInput>> =
-            decoded.rows().collect::<Result<_, _>>().unwrap();
+        let decoded_rows: Vec<Vec<InsertInput>> = decoded.rows().collect::<Result<_, _>>().unwrap();
         assert_eq!(decoded_rows, rows);
     }
 

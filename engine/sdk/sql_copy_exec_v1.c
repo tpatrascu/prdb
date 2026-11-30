@@ -9,12 +9,6 @@
 /* magic(4) + format_version(2) + column_count(2), all big-endian; see
  * engine/src/copy_rows.rs::HEADER_LEN. */
 #define COPY_ROWS_HEADER_BYTES 8
-/* Rows are decoded in bounded chunks so memory use stays O(chunk size)
- * regardless of total COPY payload size. Sized so the caller's worst-case
- * insert_values allocation (COPY_CHUNK_ROWS * PRDB_SDK_SQL_MAX_RELATION_COLUMNS
- * cells) fits comfortably within the dispatcher's
- * PRDB_SDK_SQL_DISPATCH_MAX_HEAP_BYTES budget alongside its other buffers. */
-#define COPY_CHUNK_ROWS 32
 
 static int32_t copy_fail_statement(const prdb_host_api_v1 *host, int32_t status) {
     if (status != PRDB_SDK_SQL_EXEC_OK) {
@@ -218,10 +212,20 @@ int32_t prdb_sdk_sql_execute_copy_v1(
         return copy_fail_statement(host_v3, PRDB_SDK_SQL_EXEC_BIND_ERROR);
     }
     if (resolved.column_count == 0 ||
-        resolved.column_count > PRDB_SDK_SQL_MAX_RELATION_COLUMNS ||
-        (uint64_t)COPY_CHUNK_ROWS * resolved.column_count > insert_value_capacity) {
+        resolved.column_count > PRDB_SDK_SQL_MAX_RELATION_COLUMNS) {
         return copy_fail_statement(host_v3, PRDB_SDK_SQL_EXEC_EXECUTOR_ERROR);
     }
+    /* How many rows we decode per inner pass depends on the actual column
+     * count, not a fixed worst-case constant: the caller sizes
+     * insert_values off its own (possibly approximate) idea of the column
+     * count, so derive the real chunk size from what it actually gave us. */
+    uint64_t copy_chunk_rows_64 = insert_value_capacity / resolved.column_count;
+    if (copy_chunk_rows_64 == 0) {
+        return copy_fail_statement(host_v3, PRDB_SDK_SQL_EXEC_EXECUTOR_ERROR);
+    }
+    uint32_t copy_chunk_rows = copy_chunk_rows_64 < PRDB_SDK_SQL_COPY_MAX_CHUNK_ROWS
+        ? (uint32_t)copy_chunk_rows_64
+        : PRDB_SDK_SQL_COPY_MAX_CHUNK_ROWS;
 
     uint32_t target_ordinals[PRDB_SDK_SQL_MAX_RELATION_COLUMNS];
     for (uint32_t source = 0; source < payload_column_count; ++source) {
@@ -252,11 +256,14 @@ int32_t prdb_sdk_sql_execute_copy_v1(
     uint64_t frame_capacity = insert_request_capacity < PRDB_QUERY_MAX_IPC_REQUEST_BYTES
         ? insert_request_capacity
         : PRDB_QUERY_MAX_IPC_REQUEST_BYTES;
-    uint8_t row_handles[COPY_CHUNK_ROWS * 16];
+    /* Sized for the ≤128-row-per-call stage_inserts batching below, not
+     * copy_chunk_rows -- a stage_inserts call never handles more than 128
+     * rows regardless of how many rows this outer pass decoded. */
+    uint8_t row_handles[128 * 16];
     uint32_t total_inserted = 0;
     while (offset < copy_rows_data_len) {
         uint32_t chunk_rows = 0;
-        while (chunk_rows < COPY_CHUNK_ROWS && offset < copy_rows_data_len) {
+        while (chunk_rows < copy_chunk_rows && offset < copy_rows_data_len) {
             if (offset + 4 > copy_rows_data_len) {
                 return copy_fail_statement(host_v3, PRDB_SDK_SQL_EXEC_BIND_ERROR);
             }

@@ -65,7 +65,10 @@ pub struct CopyAttempt {
 pub enum CopyError {
     /// Row `index` (0-based, within the whole `rows` iterator) didn't match
     /// `columns.len()` cells.
-    RowShapeMismatch { index: u64, cell_count: usize },
+    RowShapeMismatch {
+        index: u64,
+        cell_count: usize,
+    },
     EncodeRows(CopyRowsError),
     Submit(String),
 }
@@ -169,7 +172,10 @@ pub fn run_copy_chunk_observed(
         None => {
             let mut secret_copy = *master_secret;
             SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
-                address, token_id, &mut secret_copy, io_timeout,
+                address,
+                token_id,
+                &mut secret_copy,
+                io_timeout,
             )
             .map_err(|error| error.to_string())?
         }
@@ -196,10 +202,14 @@ pub fn run_copy_chunk_observed(
                     });
                 }
                 let mut secret_copy = *master_secret;
-                client = SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
-                    address, token_id, &mut secret_copy, io_timeout,
-                )
-                .map_err(|error| error.to_string())?;
+                client =
+                    SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
+                        address,
+                        token_id,
+                        &mut secret_copy,
+                        io_timeout,
+                    )
+                    .map_err(|error| error.to_string())?;
                 was_reused = false;
                 upload_started = observer.is_some().then(Instant::now);
                 upload = client.upload_sql_text_with_copy_rows_and_seal(
@@ -277,8 +287,9 @@ pub fn run_copy(
     receipt: &Path,
     deadline_ms: u64,
 ) -> Result<CopyOutcome, CopyError> {
-    let sql_data = crate::client_sql::encode_sql_batch_data(schema, &build_copy_sql(table, columns))
-        .map_err(|error| CopyError::Submit(error.to_string()))?;
+    let sql_data =
+        crate::client_sql::encode_sql_batch_data(schema, &build_copy_sql(table, columns))
+            .map_err(|error| CopyError::Submit(error.to_string()))?;
     let token_id = credentials.token_id;
     let master_secret: Zeroizing<[u8; TOKEN_SECRET_BYTES]> =
         Zeroizing::new(credentials.token_secret);
@@ -302,7 +313,8 @@ pub fn run_copy(
         if !chunk_full {
             continue;
         }
-        let copy_rows_payload = encode_copy_chunk(column_schema, &chunk).map_err(CopyError::EncodeRows)?;
+        let copy_rows_payload =
+            encode_copy_chunk(column_schema, &chunk).map_err(CopyError::EncodeRows)?;
         let call_credentials = ClientCredentials {
             token_id,
             token_secret: *master_secret,

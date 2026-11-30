@@ -758,7 +758,12 @@ pub fn start_and_launch_executor_selected<T, E>(
                 admit,
                 worker,
             );
-            log_launch_latency("warm", launch_started.elapsed(), invocation_id, result.is_ok());
+            log_launch_latency(
+                "warm",
+                launch_started.elapsed(),
+                invocation_id,
+                result.is_ok(),
+            );
             return result;
         }
         trigger_pool_replenish(&pool_key, config);
@@ -803,7 +808,12 @@ pub fn start_and_launch_executor_selected<T, E>(
             Ok((admitted, worker))
         },
     );
-    log_launch_latency("cold", launch_started.elapsed(), invocation_id, result.is_ok());
+    log_launch_latency(
+        "cold",
+        launch_started.elapsed(),
+        invocation_id,
+        result.is_ok(),
+    );
     result
 }
 
@@ -928,7 +938,7 @@ impl PreparedExecutor {
             Ok(child) => {
                 self.parameters.take();
                 self.sql_data.take();
-        self.copy_rows_data.take();
+                self.copy_rows_data.take();
                 let channels = self
                     .worker_channels
                     .take()
@@ -984,7 +994,15 @@ fn build_command(
     spill_enabled: bool,
     config: &ExecutorLaunchConfig,
     profile: &crate::workload_profile::WorkloadProfileLimits,
-) -> io::Result<(Command, Command, File, File, File, File, PrivateArtifactDirectory)> {
+) -> io::Result<(
+    Command,
+    Command,
+    File,
+    File,
+    File,
+    File,
+    PrivateArtifactDirectory,
+)> {
     let executor_path = config.executor_path.canonicalize()?;
     if !executor_path.is_file() {
         return Err(io::Error::new(
@@ -1595,15 +1613,13 @@ fn launch_on_prewarmed_worker<T, E>(
                 })
             },
         )?;
-        let copy_rows =
-            create_sealed_memfd(c"prdb-query-copy-rows", submission.copy_rows()).map_err(
-                |error| {
-                    ExecutorStartError::Launch(ExecutorLaunchError {
-                        launch_error: error,
-                        cleanup_error: None,
-                    })
-                },
-            )?;
+        let copy_rows = create_sealed_memfd(c"prdb-query-copy-rows", submission.copy_rows())
+            .map_err(|error| {
+                ExecutorStartError::Launch(ExecutorLaunchError {
+                    launch_error: error,
+                    cleanup_error: None,
+                })
+            })?;
         let profile_bytes = effective_profile.encode();
         let profile_file =
             create_sealed_memfd(c"prdb-query-profile", &profile_bytes).map_err(|error| {
@@ -1879,7 +1895,11 @@ mod tests {
         let pin = repository.resolve(&manifest).unwrap();
         let source_path = pin.library_path().to_path_buf();
         let source_ino_before = std::fs::metadata(&source_path).unwrap().ino();
-        let source_mode_before = std::fs::metadata(&source_path).unwrap().permissions().mode() & 0o777;
+        let source_mode_before = std::fs::metadata(&source_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
 
         let scratch = root.join("scratch");
         std::fs::create_dir(&scratch).unwrap();
@@ -1902,7 +1922,10 @@ mod tests {
 
         let staged_dir = directory.path.clone();
         drop(directory);
-        assert!(!staged_dir.exists(), "dropping the invocation directory must remove only its own hardlink");
+        assert!(
+            !staged_dir.exists(),
+            "dropping the invocation directory must remove only its own hardlink"
+        );
         assert!(
             source_path.exists(),
             "the shared pinned source must survive the invocation's directory being removed"

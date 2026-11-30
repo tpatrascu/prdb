@@ -165,18 +165,29 @@ cmd_update() {
     supervisor_unit=$(supervisor_unit_for "$name")
     gateway_unit=$(gateway_unit_for "$name")
 
-    echo "$PROG: building release binaries..."
+    echo "$PROG: building release binaries and SQL SDK shared library..."
     cargo build --release --workspace --locked
+    if command -v nix >/dev/null 2>&1; then
+        nix develop --no-update-lock-file -c make -f engine/sdk/Makefile sdk-shared-release
+    else
+        make -f engine/sdk/Makefile sdk-shared-release
+    fi
 
     local bin_dir="$REPO_ROOT/target/release"
-    echo "$PROG: redeploying binaries for instance '$name' only (other instances are unaffected)..."
+    local sdk_release_src="$REPO_ROOT/target/sdk-v1/releases/linux-x86_64/x86_64-v1/nixos-x86_64-glibc-2.42/sdk-1-abis1"
+    echo "$PROG: redeploying binaries and SDK library for instance '$name' only (other instances are unaffected)..."
+    systemctl --user stop "$gateway_unit" "$supervisor_unit" 2>/dev/null || true
     for bin in prdb-supervisor prdb-gateway prdb-executor prdb-optimizer prdb-init prdb-maintain prdb-landlock-run prdb-bench prdb-client; do
         install -m 0755 "$bin_dir/$bin" "$exec_root/$bin"
     done
     install -m 0755 "$REPO_ROOT/engine/tools/with_delegated_cgroup.sh" "$exec_root/with_delegated_cgroup.sh"
+    if [[ -f "$sdk_release_src/libprdb_sql.so.1" ]]; then
+        chmod -R u+w "$state_root/sdk-repo" 2>/dev/null || true
+        rm -rf "$state_root/sdk-repo/release-1"
+        "$exec_root/prdb-bench" --prepare-sdk-repo "$state_root/sdk-repo" "$sdk_release_src"
+    fi
 
     echo "$PROG: restarting instance '$name'..."
-    systemctl --user stop "$gateway_unit" "$supervisor_unit" 2>/dev/null || true
     systemctl --user start "$supervisor_unit"
     systemctl --user start "$gateway_unit"
     echo "$PROG: instance '$name' updated and restarted"
@@ -232,7 +243,7 @@ cmd_list() {
 }
 
 cmd_provision() {
-    local name= size_gb= oltp_threads= insert_batch_size=1000 load_threads=8
+    local name= size_gb= oltp_threads= insert_batch_size=1000 load_threads=
     local -a extra=()
     while (($#)); do
         case "$1" in
@@ -252,6 +263,9 @@ cmd_provision() {
     load_meta "$name"
     size_gb=${size_gb:-${SIZE_GB:-5.0}}
     oltp_threads=${oltp_threads:-${OLTP_THREADS:-4}}
+    # Leave --load-threads unset by default so prdb-bench's own default (CPU
+    # core count) applies; only pass it through when the caller overrides it.
+    [[ -z "$load_threads" ]] || extra+=(--load-threads "$load_threads")
 
     echo "$PROG: provisioning instance '$name' ($size_gb GB, $oltp_threads OLTP threads for sizing)..."
     "$EXEC_ROOT/prdb-bench" provision \
@@ -262,7 +276,6 @@ cmd_provision() {
         --size-gb "$size_gb" \
         --oltp-threads "$oltp_threads" \
         --insert-batch-size "$insert_batch_size" \
-        --load-threads "$load_threads" \
         "${extra[@]}"
 
     local now

@@ -7,6 +7,12 @@
 
 #define PRDB_SDK_SQL_COPY_ABI_V1_VERSION UINT32_C(1)
 #define PRDB_SDK_SQL_MAX_COPY_COLUMNS UINT32_C(4096)
+/* Upper bound on rows decoded per inner copy_rows_data chunk, shared between
+ * the caller's insert_values sizing (sql_dispatch_v1.c) and
+ * prdb_sdk_sql_execute_copy_v1's own derivation of how many rows fit in the
+ * capacity it was given (sql_copy_exec_v1.c) -- see
+ * prdb_sdk_sql_execute_copy_v1's insert_value_capacity doc below. */
+#define PRDB_SDK_SQL_COPY_MAX_CHUNK_ROWS UINT32_C(4096)
 
 /*
  * COPY <relation> [(<col>, <col>, ...)] FROM BINARY
@@ -46,6 +52,14 @@ int32_t prdb_sdk_sql_execute_copy_v1(
     uint32_t planner_column_capacity,
     prdb_sdk_sql_column_shape_v1 *executor_columns,
     uint32_t executor_column_capacity,
+    /* insert_values must hold at least enough cells for one row
+     * (resolved.column_count); the function derives its own internal
+     * decode-chunk row count as
+     * min(PRDB_SDK_SQL_COPY_MAX_CHUNK_ROWS, insert_value_capacity /
+     * resolved.column_count) once the relation is resolved, so a caller
+     * sizing this buffer off a merely-approximate column count (e.g. a
+     * cheap pre-resolve probe) still gets a correct, just not necessarily
+     * maximally large, chunk size. */
     prdb_sdk_executor_insert_value_v1 *insert_values,
     uint32_t insert_value_capacity, uint32_t *inserted_count_out);
 

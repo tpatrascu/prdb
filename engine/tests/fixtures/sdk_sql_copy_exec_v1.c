@@ -21,7 +21,7 @@ typedef struct mock_host {
     uint32_t executor_calls;
     uint32_t stage_inserts_calls;
     uint32_t statement_failed;
-    decoded_cell captured_cells[16];
+    decoded_cell captured_cells[200];
     uint32_t captured_cell_count;
 } mock_host;
 
@@ -314,6 +314,44 @@ int main(void) {
     assert(status == PRDB_SDK_SQL_EXEC_BIND_ERROR);
     assert(inserted_count == UINT32_C(0xf00d));
     assert(mock.statement_failed == 1);
+
+    /* The internal decode-chunk size scales with the capacity the caller
+     * actually hands in, rather than a fixed small constant: a capacity of
+     * 50 cells (1 column) for 120 rows must decode/stage in passes of 50,
+     * 50, 20 -- three stage_inserts calls, not the four a hardcoded 32-row
+     * chunk would require, and not the one call a 4096-row chunk would
+     * produce if capacity were ignored. */
+    mock.planner_calls = 0;
+    mock.executor_calls = 0;
+    mock.stage_inserts_calls = 0;
+    mock.statement_failed = 0;
+    mock.captured_cell_count = 0;
+    static uint8_t many_row_kinds[120];
+    static uint32_t many_row_values[120];
+    for (uint32_t row = 0; row < 120; ++row) {
+        many_row_kinds[row] = 0;
+        many_row_values[row] = row;
+    }
+    static uint8_t many_rows_payload[4096];
+    uint64_t many_rows_len = make_copy_rows_payload(
+        many_rows_payload, many_row_kinds, many_row_values, 120);
+    static prdb_sdk_executor_insert_value_v1 small_insert_values[50];
+    inserted_count = 0;
+    status = prdb_sdk_sql_execute_copy_v1(
+        &host, schema, sizeof(schema) - 1, copy_sql, sizeof(copy_sql) - 1,
+        many_rows_payload, many_rows_len, planner_response,
+        sizeof(planner_response), executor_response, sizeof(executor_response),
+        insert_request, sizeof(insert_request), planner_columns, 8,
+        executor_columns, 8, small_insert_values, 50, &inserted_count);
+    assert(status == PRDB_SDK_SQL_EXEC_OK);
+    assert(inserted_count == 120);
+    assert(mock.stage_inserts_calls == 3);
+    assert(mock.statement_failed == 0);
+    assert(mock.captured_cell_count == 120);
+    for (uint32_t row = 0; row < 120; ++row) {
+        assert(mock.captured_cells[row].has_value == 1 &&
+               mock.captured_cells[row].value == row);
+    }
 
     return 0;
 }

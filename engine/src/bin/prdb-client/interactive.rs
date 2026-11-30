@@ -629,7 +629,10 @@ pub(super) fn stream_autocommit_interactive_package(
                     deadline_ms,
                 );
                 if was_reused
-                    && matches!(upload, Err(prdb_engine::client_submit::ClientSubmitError::Io(_)))
+                    && matches!(
+                        upload,
+                        Err(prdb_engine::client_submit::ClientSubmitError::Io(_))
+                    )
                 {
                     // The held connection went stale (e.g. an idle-timeout
                     // close between statements); drop it and retry once on
@@ -796,7 +799,9 @@ pub(super) fn reconcile_interactive_package(
 }
 
 pub(super) enum InteractivePackageTerminal {
-    Completed { result_lost: bool },
+    Completed {
+        result_lost: bool,
+    },
     Failed,
     /// Aborted specifically due to an optimistic-concurrency write-write
     /// conflict (reason_code "conflict"). Only ever produced from a

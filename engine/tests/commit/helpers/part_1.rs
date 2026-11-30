@@ -690,6 +690,7 @@ pub fn executor_ipc_scan_index_range(
                 lower,
                 upper,
                 column_ids,
+                row_limit: None,
             }
             .encode()?,
         },

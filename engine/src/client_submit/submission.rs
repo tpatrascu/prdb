@@ -473,10 +473,11 @@ impl SubmissionClient {
             .and_then(ResponseValue::as_string)
             .and_then(decode_hex_array::<16>)
             .ok_or(ClientSubmitError::InvalidResponse)?;
-        if fields.len() != 5
+        if fields.len() != 6
             || !fields.contains_key("artifact_chunk_bytes")
             || !fields.contains_key("parameter_chunk_bytes")
             || !fields.contains_key("sql_data_chunk_bytes")
+            || !fields.contains_key("copy_rows_chunk_bytes")
             || fields.get("sealed") != Some(&ResponseValue::Boolean(true))
         {
             return Err(ClientSubmitError::InvalidResponse);
@@ -514,8 +515,12 @@ impl SubmissionClient {
         if transaction_binding.is_none()
             && parameters.len().saturating_add(sql_data.len()) <= Self::INLINE_SUBMIT_MAX_BYTES
         {
-            match self.try_inline_prepare_and_seal(requested_scope, parameters, sql_data, deadline_ms)
-            {
+            match self.try_inline_prepare_and_seal(
+                requested_scope,
+                parameters,
+                sql_data,
+                deadline_ms,
+            ) {
                 Ok(invocation_id) => return Ok(invocation_id),
                 Err(ClientSubmitError::ServerRejected(_)) => {}
                 Err(error) => return Err(error),
@@ -559,9 +564,13 @@ impl SubmissionClient {
             .and_then(ResponseValue::as_number)
             .filter(|bytes| (1..=self.max_chunk_bytes as u64).contains(bytes))
             .ok_or(ClientSubmitError::InvalidResponse)? as usize;
-        // artifact_chunk_bytes is still advertised for the shared PREPARE
-        // response shape, but no artifact chunk is ever uploaded here.
-        if fields.len() != 4 || !fields.contains_key("artifact_chunk_bytes") {
+        // artifact_chunk_bytes/copy_rows_chunk_bytes are still advertised for
+        // the shared PREPARE response shape, but no artifact or copy_rows
+        // chunk is ever uploaded here.
+        if fields.len() != 5
+            || !fields.contains_key("artifact_chunk_bytes")
+            || !fields.contains_key("copy_rows_chunk_bytes")
+        {
             return Err(ClientSubmitError::InvalidResponse);
         }
 
@@ -631,7 +640,8 @@ impl SubmissionClient {
             .get("copy_rows_chunk_bytes")
             .and_then(ResponseValue::as_number)
             .filter(|bytes| (1..=self.max_chunk_bytes as u64).contains(bytes))
-            .ok_or(ClientSubmitError::InvalidResponse)? as usize;
+            .ok_or(ClientSubmitError::InvalidResponse)?
+            as usize;
         // artifact_chunk_bytes/parameter_chunk_bytes are still advertised for
         // the shared PREPARE response shape, but no artifact or parameter
         // chunk is ever uploaded here.
@@ -731,7 +741,9 @@ impl SubmissionClient {
             .and_then(ResponseValue::as_number)
             .filter(|bytes| (1..=self.max_chunk_bytes as u64).contains(bytes))
             .ok_or(ClientSubmitError::InvalidResponse)? as usize;
-        if fields.len() != 4 {
+        // copy_rows_chunk_bytes is still advertised for the shared PREPARE
+        // response shape, but no copy_rows chunk is ever uploaded here.
+        if fields.len() != 5 || !fields.contains_key("copy_rows_chunk_bytes") {
             return Err(ClientSubmitError::InvalidResponse);
         }
 
