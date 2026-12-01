@@ -67,3 +67,9 @@ Mixed TPC-C throughput was 7.67 successful completions per second inside the
 window. One new-order request and the measured Q1 completed during drain.
 Correlated server logs attribute 84.178 s for Q1 and 148.080 s for Q6 to worker
 execution and result relay. Commit took 8.6 ms and 5.1 ms, respectively.
+
+The [fixture generator](../engine/src/bin/prdb-bench.rs) assigns every
+`lineitem` a discount of 0.05 and a quantity of 5, 10, 15, or 20. Every row
+therefore qualifies for Q6. The baseline's sequential scan reads the table,
+the filter admits every row, and `SUM` returns `1,220,161,000.00`. This
+fixture gives a filter index no rows to skip.
