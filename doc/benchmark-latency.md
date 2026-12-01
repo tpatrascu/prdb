@@ -34,8 +34,36 @@ repeat long enough to collect at least ten measured completions each for Q1
 and Q6. Compare actual counts and latencies in `queries.log`, since
 percentiles from one or two completions do not describe the tail.
 
+Each analytical worker runs Q1, Q6, and Q13 in order and waits for each
+request to finish before starting the next. A Q1 started during warmup can
+still be running when the measurement window closes. With one analytical
+worker, that can leave Q6 and Q13 without any measured samples.
+
 Use `prdb-client interactive-sql` with the benchmark users and scopes to
 capture `EXPLAIN ANALYZE`. The sequential scan's `scan_cols` and
 `batch_bytes` fields measure the actual executor responses. Compare the
 results of the ordinary SELECT statements too. The engine's plan timings and
 the benchmark client's end-to-end timings measure different intervals.
+
+## First baseline windows
+
+The disposable 1 GiB fixture contained 4,880,644 `lineitem` rows. The baseline
+used the instrumentation from `9c80c902` and the SQL SDK installed before the
+scan changes. These windows used a 5-second warmup, a 128 MiB redb cache, and
+one worker per active workload class. All six statements completed without
+errors in the 360-second mixed window.
+
+| Query | Isolated count | Isolated p50 | Mixed count | Mixed p50 | Mixed p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tpcc_new_order_read` | 307 | 61.535 ms | 921 | 125.857 ms | 178.673 ms |
+| `tpcc_order_status` | 308 | 61.651 ms | 921 | 125.170 ms | 177.336 ms |
+| `tpcc_payment_update` | 307 | 62.988 ms | 920 | 128.931 ms | 185.141 ms |
+| `tpch_q13_join` | 4 | 112.048 ms | 1 | 269.655 ms | 269.655 ms |
+| `tpch_q1_agg` | 4 | 13.053 s | 1 | 84.194 s | 84.194 s |
+| `tpch_q6_scan` | 5 | 13.829 s | 1 | 148.091 s | 148.091 s |
+
+The isolated TPC-C and TPC-H windows were 60 and 120 seconds, respectively.
+Mixed TPC-C throughput was 7.67 successful completions per second inside the
+window. One new-order request and the measured Q1 completed during drain.
+Correlated server logs attribute 84.178 s for Q1 and 148.080 s for Q6 to worker
+execution and result relay. Commit took 8.6 ms and 5.1 ms, respectively.
