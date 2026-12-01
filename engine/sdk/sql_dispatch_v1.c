@@ -7,6 +7,7 @@
 #include "prdb_sdk_sql_v1.h"
 #include "prdb_sdk_sql_spill_sort_v1.h"
 #include "sql_ast_internal.h"
+#include "sql_group_exec_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -740,6 +741,7 @@ static int32_t sql_run_internal(
     int is_ordered_select = 0;
     int ordered_join_needs_latch = 0;
     int fallback_to_unified = 0;
+    int tried_bounded_group = 0;
     uint32_t parameter_count = 0;
     uint32_t declared_count = 0;
     uint64_t allocated_heap_bytes = 0;
@@ -918,7 +920,8 @@ static int32_t sql_run_internal(
             status = PRDB_SDK_SQL_EXEC_UNSUPPORTED;
         }
         if (status == PRDB_SDK_SQL_EXEC_UNSUPPORTED) {
-            status = prdb_sdk_sql_execute_group_typed_v1(
+            tried_bounded_group = 1;
+            status = prdb_sql_try_group_typed(
                 host, schema, schema_len, sql, sql_len, values, metadata,
                 parameter_count, SQL_DISPATCH_CANDIDATES,
                 SQL_DISPATCH_BATCH_BYTES, planner_response,
@@ -931,7 +934,8 @@ static int32_t sql_run_internal(
                 SQL_DISPATCH_BATCH_BYTES, write_group_sqlr_tuple, &result);
         }
     } else if (is_single_grouped) {
-        status = prdb_sdk_sql_execute_group_typed_v1(
+        tried_bounded_group = 1;
+        status = prdb_sql_try_group_typed(
             host, schema, schema_len, sql, sql_len, values, metadata,
             parameter_count,
             SQL_DISPATCH_CANDIDATES, SQL_DISPATCH_BATCH_BYTES,
@@ -948,7 +952,7 @@ static int32_t sql_run_internal(
      * shape matches; retry the same statement on the unbounded,
      * optimizer-backed path instead of surfacing a spurious failure for a
      * query that the general path handles fine. */
-    if ((is_grouped || is_single_grouped) &&
+    if (tried_bounded_group &&
         (status == PRDB_SDK_SQL_EXEC_MATERIALIZATION_LIMIT ||
          status == PRDB_SDK_SQL_EXEC_REQUEST_LIMIT)) {
         fallback_to_unified = 1;

@@ -4,6 +4,7 @@
 #include "prdb_sdk_planner_v1.h"
 #include "prdb_sdk_sql_order_v1.h"
 #include "sql_parameter_internal.h"
+#include "sql_group_exec_internal.h"
 
 #include <string.h>
 
@@ -128,6 +129,11 @@ static int valid_group_host(const prdb_host_api_v1 *host) {
            host->abi_version == PRDB_QUERY_ABI_VERSION &&
            host->statement_failure != NULL &&
            host->executor_request != NULL && host->planner_request != NULL;
+}
+
+static int group_limit_status(int32_t status) {
+    return status == PRDB_SDK_SQL_EXEC_MATERIALIZATION_LIMIT ||
+           status == PRDB_SDK_SQL_EXEC_REQUEST_LIMIT;
 }
 
 static int32_t execute_group_internal(
@@ -830,7 +836,7 @@ static int32_t execute_group_internal(
             &close_response_len);
         cursor_open = 0;
         if (status != PRDB_SDK_EXECUTOR_OK &&
-            final_status == PRDB_SDK_SQL_EXEC_OK) {
+            (final_status == PRDB_SDK_SQL_EXEC_OK || group_limit_status(final_status))) {
             final_status = PRDB_SDK_SQL_EXEC_EXECUTOR_ERROR;
         }
     }
@@ -840,18 +846,9 @@ static int32_t execute_group_internal(
         if (status != PRDB_SDK_EXECUTOR_OK || cancelled)
             final_status = PRDB_SDK_SQL_EXEC_EXECUTOR_ERROR;
     }
-    /* MATERIALIZATION_LIMIT/REQUEST_LIMIT mean this fixed-capacity fast path
-     * (bounded by PRDB_SDK_SQL_GROUP_MAX_ROWS / SQL_EXEC_V7_MAX_SCAN_PAGES)
-     * cannot hold this statement's row volume -- not a genuine statement
-     * error. Returning it through fail_statement would latch the invocation
-     * as failed via host->statement_failure before the dispatcher gets a
-     * chance to retry the same statement on the unbounded, optimizer-backed
-     * path, so (like PRDB_SDK_SQL_EXEC_UNSUPPORTED elsewhere in this
-     * dispatch cascade) it must be returned as a plain status, not latched. */
-    if (final_status == PRDB_SDK_SQL_EXEC_MATERIALIZATION_LIMIT ||
-        final_status == PRDB_SDK_SQL_EXEC_REQUEST_LIMIT) {
-        return final_status;
-    }
+    /* The dispatcher can retry these limits before output, once cleanup
+     * succeeds. Public grouped runners latch the same limits as failures. */
+    if (group_limit_status(final_status)) return final_status;
     if (final_status != PRDB_SDK_SQL_EXEC_OK) {
         return fail_statement(host_v3, final_status);
     }
@@ -1793,7 +1790,7 @@ int32_t prdb_sdk_sql_execute_group_v1(
     uint32_t cell_scratch_capacity, uint8_t *materialized_bytes,
     uint64_t materialized_bytes_capacity,
     prdb_sdk_sql_group_row_v1_fn on_group, void *result_context) {
-    return execute_group_internal(
+    int32_t status = execute_group_internal(
         host_v3, schema, schema_len, sql, sql_len, parameters, NULL, parameter_count,
         max_candidates, max_batch_bytes, planner_response,
         planner_response_capacity, executor_response,
@@ -1803,9 +1800,10 @@ int32_t prdb_sdk_sql_execute_group_v1(
         materialized_bytes, materialized_bytes_capacity, NULL, NULL, NULL,
         NULL, NULL, NULL, NULL, NULL, result_context, 0, 0, 0, 0, 1, 1, 1,
         0, NULL, 1, NULL, PRDB_SDK_SQL_ABI_V1_VERSION, on_group);
+    return group_limit_status(status) ? fail_statement(host_v3, status) : status;
 }
 
-int32_t prdb_sdk_sql_execute_group_typed_v1(
+int32_t prdb_sql_try_group_typed(
     const prdb_host_api_v1 *host_v3, const uint8_t *schema,
     uint32_t schema_len, const uint8_t *sql, uint64_t sql_len,
     const prdb_sdk_value_v1 *parameters,
@@ -1836,6 +1834,34 @@ int32_t prdb_sdk_sql_execute_group_typed_v1(
         materialized_bytes, materialized_bytes_capacity, NULL, NULL, NULL,
         NULL, NULL, NULL, NULL, NULL, result_context, 0, 0, 0, 0, 1, 1, 1,
         0, NULL, 1, NULL, PRDB_SDK_SQL_ABI_V1_VERSION, on_group);
+}
+
+int32_t prdb_sdk_sql_execute_group_typed_v1(
+    const prdb_host_api_v1 *host_v3, const uint8_t *schema,
+    uint32_t schema_len, const uint8_t *sql, uint64_t sql_len,
+    const prdb_sdk_value_v1 *parameters,
+    const prdb_sdk_sql_parameter_metadata_v1 *parameter_metadata,
+    uint32_t parameter_count,
+    uint16_t max_candidates, uint32_t max_batch_bytes,
+    uint8_t *planner_response, uint64_t planner_response_capacity,
+    uint8_t *executor_response, uint64_t executor_response_capacity,
+    uint8_t *batch_response, uint64_t batch_response_capacity,
+    prdb_sdk_sql_column_shape_v1 *planner_columns,
+    uint32_t planner_column_capacity,
+    prdb_sdk_sql_column_shape_v1 *executor_columns,
+    uint32_t executor_column_capacity, prdb_sdk_value_v1 *cell_scratch,
+    uint32_t cell_scratch_capacity, uint8_t *materialized_bytes,
+    uint64_t materialized_bytes_capacity,
+    prdb_sdk_sql_group_row_v1_fn on_group, void *result_context) {
+    int32_t status = prdb_sql_try_group_typed(
+        host_v3, schema, schema_len, sql, sql_len, parameters,
+        parameter_metadata, parameter_count, max_candidates, max_batch_bytes,
+        planner_response, planner_response_capacity, executor_response,
+        executor_response_capacity, batch_response, batch_response_capacity,
+        planner_columns, planner_column_capacity, executor_columns,
+        executor_column_capacity, cell_scratch, cell_scratch_capacity,
+        materialized_bytes, materialized_bytes_capacity, on_group, result_context);
+    return group_limit_status(status) ? fail_statement(host_v3, status) : status;
 }
 
 int32_t prdb_sdk_sql_execute_group_having_optimizer_v1(
