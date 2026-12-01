@@ -54,6 +54,9 @@ Runs the OLTP/OLAP/micro-insert measurement workload against an already-provisio
 
 `--workload` accepts `mixed` (default), `tpcc`, `tpch`, or `micro-insert` (an isolated single-thread INSERT-latency microbenchmark, useful for measuring load/insert path changes in isolation).
 
+The captured `EXPLAIN ANALYZE` plans for all six built-in TPC-C/TPC-H queries
+are in [`benchmark-query-plans.md`](benchmark-query-plans.md).
+
 ## Instance Metadata & the `--size-gb`/`--oltp-threads` Coupling
 
 `generate_and_load_data`'s warehouse count is derived from `size_gb`/`oltp_threads` at **provision** time, and the OLTP measurement threads target warehouses using the *same* derivation — so `run-test`'s `--oltp-threads` must match what `provision` actually used, or OLTP updates would target warehouses that don't exist in the loaded data.
