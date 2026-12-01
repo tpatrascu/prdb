@@ -953,8 +953,9 @@ static int32_t sql_run_internal(
          status == PRDB_SDK_SQL_EXEC_REQUEST_LIMIT)) {
         fallback_to_unified = 1;
     }
-    if (fallback_to_unified) {
-        /* fallthrough */
+    if (is_grouped || is_single_grouped) {
+        /* The grouped runner above already owns this statement's result or
+         * failure. Only the explicit limit fallback may execute it again. */
     } else if (is_single_key_join) {
         status = prdb_sdk_sql_execute_inner_join_v1(
             host, schema, schema_len, sql, sql_len, NULL, 0,
