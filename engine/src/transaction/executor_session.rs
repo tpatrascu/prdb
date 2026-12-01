@@ -740,16 +740,7 @@ impl ExecutorMetadataConnection<'_, '_> {
         }
         let mut rows = Vec::with_capacity(full_rows.len());
         for full_shape in full_rows {
-            let cells = scan
-                .selected_column_ordinals
-                .iter()
-                .map(|ordinal| {
-                    full_shape
-                        .get(*ordinal)
-                        .cloned()
-                        .ok_or(TransactionError::InvalidMetadataRequest)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let cells = project_authorized_cells(full_shape, &scan.selected_column_ordinals)?;
             let token = match new_metadata_cursor_token(
                 &mut self.used_row_tokens,
                 EXECUTOR_ROW_HANDLE_TOKEN_KIND,
@@ -831,16 +822,7 @@ impl ExecutorMetadataConnection<'_, '_> {
                 self.transaction.abort()?;
                 return Err(TransactionError::InvalidMetadataRequest);
             }
-            let selected_cells = scan
-                .selected_column_ordinals
-                .iter()
-                .map(|ordinal| {
-                    cells
-                        .get(*ordinal)
-                        .cloned()
-                        .ok_or(TransactionError::InvalidMetadataRequest)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let selected_cells = project_authorized_cells(cells, &scan.selected_column_ordinals)?;
             let token = match new_metadata_cursor_token(
                 &mut self.used_row_tokens,
                 EXECUTOR_ROW_HANDLE_TOKEN_KIND,
@@ -962,17 +944,15 @@ impl ExecutorMetadataConnection<'_, '_> {
                 self.transaction.abort()?;
                 return Err(TransactionError::InvalidMetadataRequest);
             }
-            let selected_cells = scan
-                .selected_column_ordinals
-                .iter()
-                .map(|ordinal| {
-                    cells
-                        .get(*ordinal)
-                        .cloned()
-                        .ok_or(TransactionError::InvalidMetadataRequest)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let row_bytes = executor_batch_row_encoded_size(&selected_cells)?;
+            let row_bytes =
+                scan.selected_column_ordinals
+                    .iter()
+                    .try_fold(18usize, |size, ordinal| {
+                        let cell = cells
+                            .get(*ordinal)
+                            .ok_or(TransactionError::InvalidMetadataRequest)?;
+                        add_executor_batch_cell_size(size, cell)
+                    })?;
             if encoded_bytes.saturating_add(row_bytes) > max_bytes {
                 if rows.is_empty() {
                     self.transaction.abort()?;
@@ -995,6 +975,7 @@ impl ExecutorMetadataConnection<'_, '_> {
                     return Err(error);
                 }
             };
+            let selected_cells = project_authorized_cells(cells, &scan.selected_column_ordinals)?;
             self.row_handles.insert(token, row_id);
             rows.push((ExecutorRowHandle { token }, selected_cells));
             encoded_bytes += row_bytes;
@@ -1179,30 +1160,58 @@ impl Drop for ExecutorMetadataConnection<'_, '_> {
     }
 }
 
+/// Column ordinals come from OPEN_SCAN in declared column order. Move only
+/// the selected sanitized cells instead of cloning field payloads into a
+/// second vector. Row and cell authorization ran against the original tuple.
+fn project_authorized_cells(
+    mut cells: Vec<SanitizedCell>,
+    ordinals: &[usize],
+) -> Result<Vec<SanitizedCell>, TransactionError> {
+    if ordinals
+        .last()
+        .is_some_and(|ordinal| *ordinal >= cells.len())
+    {
+        return Err(TransactionError::InvalidMetadataRequest);
+    }
+    if ordinals.len() == cells.len() {
+        return Ok(cells);
+    }
+    let mut selected = ordinals.iter().copied().peekable();
+    let mut ordinal = 0;
+    cells.retain(|_| {
+        let keep = selected.next_if_eq(&ordinal).is_some();
+        ordinal += 1;
+        keep
+    });
+    Ok(cells)
+}
+
 pub(super) fn executor_batch_row_encoded_size(
     cells: &[SanitizedCell],
 ) -> Result<usize, TransactionError> {
-    let mut size = 18usize; // Opaque row handle and cell count.
-    for cell in cells {
-        size = size
-            .checked_add(match cell {
-                SanitizedCell::Null | SanitizedCell::Redacted => 1,
-                SanitizedCell::Value(value) => {
-                    let value_bytes = match value {
-                        ScalarValue::Boolean(_) => 1,
-                        ScalarValue::SmallInt(_) => 2,
-                        ScalarValue::Integer(_) | ScalarValue::Date(_) => 4,
-                        ScalarValue::BigInt(_) | ScalarValue::TimestampTz(_) => 8,
-                        ScalarValue::Decimal(_) | ScalarValue::Uuid(_) => 16,
-                        ScalarValue::Text(value) | ScalarValue::Varchar(value) => value.len(),
-                        ScalarValue::Bytea(value) => value.len(),
-                    };
-                    6usize
-                        .checked_add(value_bytes)
-                        .ok_or(TransactionError::MetadataResultTooLarge)?
-                }
-            })
-            .ok_or(TransactionError::MetadataResultTooLarge)?;
-    }
-    Ok(size)
+    cells.iter().try_fold(18, add_executor_batch_cell_size)
+}
+
+fn add_executor_batch_cell_size(
+    size: usize,
+    cell: &SanitizedCell,
+) -> Result<usize, TransactionError> {
+    size.checked_add(match cell {
+        SanitizedCell::Null | SanitizedCell::Redacted => 1,
+        SanitizedCell::Value(value) => {
+            let value_bytes = match value {
+                ScalarValue::Boolean(_) => 1,
+                ScalarValue::SmallInt(_) => 2,
+                ScalarValue::Integer(_) | ScalarValue::Date(_) => 4,
+                ScalarValue::BigInt(_) | ScalarValue::TimestampTz(_) => 8,
+                ScalarValue::Decimal(_) | ScalarValue::Uuid(_) => 16,
+                ScalarValue::Text(value) | ScalarValue::Varchar(value) => value.len(),
+                ScalarValue::Bytea(value) => value.len(),
+            };
+            6usize
+                .checked_add(value_bytes)
+                .ok_or(TransactionError::MetadataResultTooLarge)?
+        }
+    })
+    .ok_or(TransactionError::MetadataResultTooLarge)
 }

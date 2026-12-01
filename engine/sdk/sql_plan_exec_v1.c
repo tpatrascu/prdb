@@ -1,4 +1,5 @@
 #include "sql_ast_internal.h"
+#include "executor_scan_internal.h"
 #include "prdb_sdk_sql_result_v1.h"
 #include "prdb_sdk_sql_dispatch_v1.h"
 #include "prdb_sdk_planner_v1.h"
@@ -145,6 +146,8 @@ typedef struct sql_profile_node {
     uint64_t elapsed_ns;
     uint64_t ipc_calls;
     uint64_t batches;
+    uint64_t batch_bytes;
+    uint32_t scan_cols;
     uint64_t spilled_bytes;
     uint32_t depth;
 } sql_profile_node;
@@ -308,6 +311,8 @@ typedef struct exec_ctx {
     sql_profiler *profiler;
     uint64_t ipc_calls;
     uint64_t batches_fetched;
+    uint64_t batch_bytes;
+    uint64_t scan_rows_delivered;
     uint64_t spilled_bytes;
 } exec_ctx;
 
@@ -1655,16 +1660,26 @@ static int is_cte_ref(const exec_ctx *ec, const prdb_sql_table_ref *ref) {
 static int32_t resolve_base_relation_meta(
     exec_ctx *ec, const uint8_t *schema, uint32_t schema_len,
     const uint8_t *rel_name, uint32_t rel_len,
-    prdb_sdk_executor_relation_v1 *rel_out, mat_table *meta_out) {
+    prdb_sdk_executor_relation_v1 *rel_out, mat_table *meta_out,
+    uint8_t (**column_ids_out)[16]) {
     prdb_sdk_sql_column_shape_v1 *cols =
         (prdb_sdk_sql_column_shape_v1 *)calloc(
             PRDB_SDK_SQL_MAX_RELATION_COLUMNS, sizeof(*cols));
     if (cols == NULL) return PRDB_SDK_SQL_DISPATCH_RESOURCE_ERROR;
+    uint8_t (*column_ids)[16] = NULL;
+    if (column_ids_out != NULL) {
+        column_ids = prdb_sql_arena_alloc(
+            &meta_out->arena, PRDB_SDK_SQL_MAX_RELATION_COLUMNS * 16u, 1);
+        if (column_ids == NULL) {
+            free(cols);
+            return PRDB_SDK_SQL_DISPATCH_RESOURCE_ERROR;
+        }
+    }
     uint64_t resp_len = 0;
-    int32_t status = prdb_sdk_executor_resolve_relation_v1(
+    int32_t status = prdb_executor_resolve_relation_with_ids(
         ec->host, schema, schema_len, rel_name, rel_len, ec->resp_buf,
         EXEC_RESP_BYTES, &resp_len, rel_out, sizeof(*rel_out), cols,
-        PRDB_SDK_SQL_MAX_RELATION_COLUMNS);
+        PRDB_SDK_SQL_MAX_RELATION_COLUMNS, column_ids);
     if (status != PRDB_SDK_EXECUTOR_OK) {
         free(cols);
         return PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR;
@@ -1687,6 +1702,7 @@ static int32_t resolve_base_relation_meta(
         }
     }
     free(cols);
+    if (column_ids_out != NULL) *column_ids_out = column_ids;
     return PRDB_SDK_SQL_DISPATCH_OK;
 }
 
@@ -1695,12 +1711,19 @@ typedef int32_t (*stream_row_consumer_fn)(void *ctx,
                                           uint32_t col_count,
                                           uint8_t *stop_out);
 
+typedef struct scan_projection {
+    const uint8_t (*column_ids)[16];
+    const uint16_t *ordinals;
+    uint16_t count;
+} scan_projection;
+
 typedef struct base_scan_stream {
     exec_ctx *ec;
     uint8_t cursor[16];
     uint8_t cursor_open;
     uint8_t eof;
     uint32_t col_count;
+    scan_projection projection;
     uint32_t max_pages;
     uint32_t page_idx;
     uint8_t *batch_buf;
@@ -1710,12 +1733,13 @@ typedef struct base_scan_stream {
     prdb_sdk_value_v1 *cells;
 } base_scan_stream;
 
-static int32_t base_scan_stream_open(exec_ctx *ec,
-                                     const prdb_sdk_executor_relation_v1 *rel,
-                                     base_scan_stream *s) {
+static int32_t base_scan_stream_open_projected(
+    exec_ctx *ec, const prdb_sdk_executor_relation_v1 *rel,
+    const scan_projection *projection, base_scan_stream *s) {
     memset(s, 0, sizeof(*s));
     s->ec = ec;
     s->col_count = rel->column_count;
+    if (projection != NULL) s->projection = *projection;
     s->max_pages = ec->budgets.sql_exec_max_scan_pages;
     if (s->max_pages == 0) s->max_pages = 1000000;
     s->batch_buf = (uint8_t *)malloc(EXEC_RESP_BYTES);
@@ -1730,17 +1754,32 @@ static int32_t base_scan_stream_open(exec_ctx *ec,
         return PRDB_SDK_SQL_DISPATCH_RESOURCE_ERROR;
     }
     uint64_t resp_len = 0;
-    if (prdb_sdk_executor_open_full_scan_v1(
-            ec->host, rel->executor_handle, ec->resp_buf, EXEC_RESP_BYTES,
-            &resp_len, s->cursor) != PRDB_SDK_EXECUTOR_OK) {
+    if (prdb_executor_open_projected_scan(
+            ec->host, rel->executor_handle, s->projection.column_ids,
+            s->projection.count, ec->req_buf, EXEC_REQ_BYTES, ec->resp_buf,
+            EXEC_RESP_BYTES, &resp_len, s->cursor) != PRDB_SDK_EXECUTOR_OK) {
         free(s->batch_buf);
         free(s->cells);
         s->batch_buf = NULL;
         s->cells = NULL;
         return PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR;
     }
+    if (s->projection.count != 0) {
+        /* Any unexpected access to an omitted ordinal must fail closed. */
+        for (uint32_t c = 0; c < s->col_count; ++c) {
+            s->cells[c].struct_size = sizeof(s->cells[c]);
+            s->cells[c].abi_version = PRDB_SDK_VALUE_ABI_V1_VERSION;
+            s->cells[c].state = PRDB_SDK_VALUE_STATE_REDACTED;
+        }
+    }
     s->cursor_open = 1;
     return PRDB_SDK_SQL_DISPATCH_OK;
+}
+
+static int32_t base_scan_stream_open(exec_ctx *ec,
+                                     const prdb_sdk_executor_relation_v1 *rel,
+                                     base_scan_stream *s) {
+    return base_scan_stream_open_projected(ec, rel, NULL, s);
 }
 
 static void base_scan_stream_close(base_scan_stream *s) {
@@ -1761,9 +1800,12 @@ static int32_t base_scan_stream_next(base_scan_stream *s, uint8_t *has_row_out) 
     *has_row_out = 0;
     while (!s->eof) {
         if (s->row_idx >= s->batch.row_count) {
-            if (!s->cursor_open || s->page_idx >= s->max_pages) {
+            if (!s->cursor_open) {
                 s->eof = 1;
                 break;
+            }
+            if (s->page_idx >= s->max_pages) {
+                return PRDB_SDK_SQL_DISPATCH_RESOURCE_ERROR;
             }
             if ((s->page_idx & 15U) == 0U) {
                 int32_t cancelled = 0;
@@ -1784,6 +1826,10 @@ static int32_t base_scan_stream_next(base_scan_stream *s, uint8_t *has_row_out) 
             }
             ++s->ec->ipc_calls;
             ++s->ec->batches_fetched;
+            if (s->ec->profiler != NULL) {
+                s->ec->batch_bytes += resp_len;
+                s->ec->scan_rows_delivered += s->batch.row_count;
+            }
             ++s->page_idx;
             s->row_idx = 0;
             if (prdb_sdk_batch_rows_begin_v1(&s->batch, &s->riter,
@@ -1804,10 +1850,12 @@ static int32_t base_scan_stream_next(base_scan_stream *s, uint8_t *has_row_out) 
                 continue;
             }
         }
+        uint32_t returned_cols = s->projection.count == 0
+                                     ? s->col_count : s->projection.count;
         prdb_sdk_row_v1 row = {0};
         if (prdb_sdk_batch_row_next_v1(&s->riter, &row, sizeof(row)) !=
                 PRDB_SDK_BATCH_OK ||
-            row.cell_count != s->col_count) {
+            row.cell_count != returned_cols) {
             return PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR;
         }
         prdb_sdk_cell_iterator_v1 citer = {0};
@@ -1815,9 +1863,11 @@ static int32_t base_scan_stream_next(base_scan_stream *s, uint8_t *has_row_out) 
             PRDB_SDK_BATCH_OK) {
             return PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR;
         }
-        for (uint32_t c = 0; c < s->col_count; ++c) {
-            if (prdb_sdk_cell_next_v1(&citer, &s->cells[c],
-                                      sizeof(s->cells[c])) !=
+        for (uint32_t c = 0; c < returned_cols; ++c) {
+            uint32_t ordinal = s->projection.count == 0
+                                   ? c : s->projection.ordinals[c];
+            if (prdb_sdk_cell_next_v1(&citer, &s->cells[ordinal],
+                                      sizeof(s->cells[ordinal])) !=
                 PRDB_SDK_BATCH_OK) {
                 return PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR;
             }
@@ -1834,10 +1884,11 @@ static int32_t base_scan_stream_next(base_scan_stream *s, uint8_t *has_row_out) 
 
 static int32_t stream_base_relation(exec_ctx *ec,
                                     const prdb_sdk_executor_relation_v1 *rel,
+                                    const scan_projection *projection,
                                     stream_row_consumer_fn consumer,
                                     void *consumer_ctx) {
     base_scan_stream s;
-    int32_t st = base_scan_stream_open(ec, rel, &s);
+    int32_t st = base_scan_stream_open_projected(ec, rel, projection, &s);
     if (st != PRDB_SDK_SQL_DISPATCH_OK) return st;
     uint8_t has_row = 0;
     uint8_t stop = 0;
@@ -1849,6 +1900,102 @@ static int32_t stream_base_relation(exec_ctx *ec,
     }
     base_scan_stream_close(&s);
     return st;
+}
+
+/* Return false when the bound expression may have dependencies we cannot
+ * enumerate (including correlated subqueries). Keep the full row then. */
+static int mark_scan_columns(const prdb_sql_expr *e, uint8_t *used,
+                             uint32_t count) {
+    if (e == NULL) return 1;
+    switch (e->kind) {
+        case PRDB_SQL_EXPR_NULL:
+        case PRDB_SQL_EXPR_BOOL:
+        case PRDB_SQL_EXPR_INT:
+        case PRDB_SQL_EXPR_DECIMAL:
+        case PRDB_SQL_EXPR_STRING:
+        case PRDB_SQL_EXPR_DATE:
+        case PRDB_SQL_EXPR_TIMESTAMP:
+        case PRDB_SQL_EXPR_INTERVAL:
+        case PRDB_SQL_EXPR_PARAMETER:
+            return 1;
+        case PRDB_SQL_EXPR_COLUMN:
+            if (e->u.col.scope_depth != 0) return 1;
+            if (!e->is_bound || e->u.col.col_ordinal >= count) return 0;
+            used[e->u.col.col_ordinal] = 1;
+            return 1;
+        case PRDB_SQL_EXPR_UNARY:
+            return mark_scan_columns(e->u.unary.operand, used, count);
+        case PRDB_SQL_EXPR_BINARY:
+            return mark_scan_columns(e->u.binary.left, used, count) &&
+                   mark_scan_columns(e->u.binary.right, used, count);
+        case PRDB_SQL_EXPR_BETWEEN:
+            return mark_scan_columns(e->u.between.expr, used, count) &&
+                   mark_scan_columns(e->u.between.low, used, count) &&
+                   mark_scan_columns(e->u.between.high, used, count);
+        case PRDB_SQL_EXPR_IN_LIST:
+            if (!mark_scan_columns(e->u.in_list.expr, used, count)) return 0;
+            for (uint32_t i = 0; i < e->u.in_list.item_count; ++i) {
+                if (!mark_scan_columns(e->u.in_list.items[i], used, count)) return 0;
+            }
+            return 1;
+        case PRDB_SQL_EXPR_CASE:
+            if (!mark_scan_columns(e->u.case_expr.operand, used, count) ||
+                !mark_scan_columns(e->u.case_expr.else_expr, used, count)) return 0;
+            for (uint32_t i = 0; i < e->u.case_expr.branch_count; ++i) {
+                if (!mark_scan_columns(e->u.case_expr.when_exprs[i], used, count) ||
+                    !mark_scan_columns(e->u.case_expr.then_exprs[i], used, count)) return 0;
+            }
+            return 1;
+        case PRDB_SQL_EXPR_EXTRACT:
+            return mark_scan_columns(e->u.extract.arg, used, count);
+        case PRDB_SQL_EXPR_SUBSTRING:
+            return mark_scan_columns(e->u.substring.str, used, count) &&
+                   mark_scan_columns(e->u.substring.start, used, count) &&
+                   mark_scan_columns(e->u.substring.len, used, count);
+        case PRDB_SQL_EXPR_COALESCE:
+            for (uint32_t i = 0; i < e->u.coalesce.arg_count; ++i) {
+                if (!mark_scan_columns(e->u.coalesce.args[i], used, count)) return 0;
+            }
+            return 1;
+        case PRDB_SQL_EXPR_AGGREGATE:
+            return mark_scan_columns(e->u.agg.arg, used, count);
+        default:
+            return 0;
+    }
+}
+
+static scan_projection select_scan_projection(
+    const prdb_sql_select_ast *sel, const prdb_sql_select_item *proj,
+    uint32_t proj_count, uint32_t col_count, uint8_t (*ids)[16],
+    uint16_t *ordinals) {
+    scan_projection result = {0};
+    uint8_t used[PRDB_SDK_SQL_MAX_RELATION_COLUMNS] = {0};
+    if (ids == NULL ||
+        !mark_scan_columns(sel->where_expr, used, col_count) ||
+        !mark_scan_columns(sel->having_expr, used, col_count)) return result;
+    for (uint32_t i = 0; i < proj_count; ++i) {
+        if (!mark_scan_columns(proj[i].expr, used, col_count)) return result;
+    }
+    for (uint32_t i = 0; i < sel->group_by_count; ++i) {
+        if (!mark_scan_columns(sel->group_by[i], used, col_count)) return result;
+    }
+    for (uint32_t i = 0; i < sel->order_by_count; ++i) {
+        if (!mark_scan_columns(sel->order_by[i].expr, used, col_count)) return result;
+    }
+
+    uint16_t selected = 0;
+    for (uint32_t c = 0; c < col_count; ++c) {
+        if (used[c]) {
+            ordinals[selected] = (uint16_t)c;
+            if (selected != c) memcpy(ids[selected], ids[c], 16);
+            ++selected;
+        }
+    }
+    /* OPEN_SCAN count zero means the full shape, including for COUNT(*). */
+    if (selected != 0 && selected < col_count) {
+        result = (scan_projection){ids, ordinals, selected};
+    }
+    return result;
 }
 
 static int pack_spill_join_record(uint8_t side, const prdb_sdk_value_v1 *cells,
@@ -2530,6 +2677,12 @@ static int32_t prof_emit_result(exec_ctx *ec, const sql_profiler *p) {
                 pos += (size_t)snprintf(line + pos, sizeof(line) - pos,
                                         " batches=%llu",
                                         (unsigned long long)n->batches);
+            }
+            if (n->scan_cols > 0) {
+                pos += (size_t)snprintf(line + pos, sizeof(line) - pos,
+                                        " scan_cols=%u batch_bytes=%llu",
+                                        n->scan_cols,
+                                        (unsigned long long)n->batch_bytes);
             }
             if (n->spilled_bytes > 0) {
                 pos += (size_t)snprintf(line + pos, sizeof(line) - pos,
@@ -3609,6 +3762,7 @@ static int32_t exec_select_to_table(exec_ctx *ec, prdb_sql_select_ast *sel,
     int use_stream = 0;
     int is_stream_join = 0;
     prdb_sdk_executor_relation_v1 rel_l = {0}, rel_r = {0};
+    uint8_t (*scan_column_ids)[16] = NULL;
     uint32_t join_left_cols = 0, join_right_cols = 0;
     prdb_sql_expr *join_eq_left = NULL, *join_eq_right = NULL;
 
@@ -3623,7 +3777,7 @@ static int32_t exec_select_to_table(exec_ctx *ec, prdb_sql_select_ast *sel,
                                   : ec->schema_len;
             st = resolve_base_relation_meta(
                 ec, sc, sc_len, sel->from->u.base.name,
-                sel->from->u.base.name_len, &rel_l, &from_t);
+                sel->from->u.base.name_len, &rel_l, &from_t, &scan_column_ids);
             if (st != PRDB_SDK_SQL_DISPATCH_OK) {
                 mat_table_free(&from_t);
                 goto cleanup_ctes;
@@ -3663,11 +3817,11 @@ static int32_t exec_select_to_table(exec_ctx *ec, prdb_sql_select_ast *sel,
                                    : ec->schema_len;
             st = resolve_base_relation_meta(ec, lsc, lsc_len, lref->u.base.name,
                                             lref->u.base.name_len, &rel_l,
-                                            &lmeta);
+                                            &lmeta, NULL);
             if (st == PRDB_SDK_SQL_DISPATCH_OK) {
                 st = resolve_base_relation_meta(
                     ec, rsc, rsc_len, rref->u.base.name, rref->u.base.name_len,
-                    &rel_r, &rmeta);
+                    &rel_r, &rmeta, NULL);
             }
             if (st != PRDB_SDK_SQL_DISPATCH_OK) {
                 mat_table_free(&lmeta);
@@ -4140,8 +4294,14 @@ static int32_t exec_select_to_table(exec_ctx *ec, prdb_sql_select_ast *sel,
                 }
             }
             if (!handled_by_opt) {
-                st = stream_base_relation(ec, &rel_l, stream_select_consume_row,
-                                          &sctx);
+                uint16_t scan_ordinals[PRDB_SDK_SQL_MAX_RELATION_COLUMNS];
+                scan_projection projection = select_scan_projection(
+                    sel, proj, proj_cnt, rel_l.column_count, scan_column_ids,
+                    scan_ordinals);
+                uint64_t bytes0 = ec->batch_bytes;
+                uint64_t rows0 = ec->scan_rows_delivered;
+                st = stream_base_relation(ec, &rel_l, &projection,
+                                          stream_select_consume_row, &sctx);
                 if (ec->profiler != NULL) {
                     uint16_t sidx = 0;
                     int32_t pslot = 0;
@@ -4157,6 +4317,10 @@ static int32_t exec_select_to_table(exec_ctx *ec, prdb_sql_select_ast *sel,
                         pr->elapsed_ns += prof_now_ns() - scan_t0;
                         pr->ipc_calls += ec->ipc_calls - ipc0;
                         pr->batches += ec->batches_fetched - batch0;
+                        pr->actual_rows += ec->scan_rows_delivered - rows0;
+                        pr->batch_bytes += ec->batch_bytes - bytes0;
+                        pr->scan_cols = projection.count != 0
+                                            ? projection.count : rel_l.column_count;
                     }
                 }
             }
@@ -4309,7 +4473,7 @@ static int32_t exec_select_to_table(exec_ctx *ec, prdb_sql_select_ast *sel,
                             sel->from->u.join.on_cond, &sub_rt, buckets,
                             next_idx, lkeys, nbuckets, cscale,
                             stream_select_consume_row, &sctx};
-                        st = stream_base_relation(ec, &rel_r,
+                        st = stream_base_relation(ec, &rel_r, NULL,
                                                   mem_join_probe_row_cb, &mctx);
                         for (uint32_t l = 0; l < left_build.row_count; ++l)
                             prdb_sql_owned_val_free(&lkeys[l]);
@@ -5274,7 +5438,7 @@ static int32_t load_dml_target_table(exec_ctx *ec, const uint8_t *sc,
     mat_table meta;
     mat_table_init(&meta, 4 * 1024 * 1024);
     int32_t st = resolve_base_relation_meta(ec, sc, sc_len, rel_name, rel_len,
-                                            &rel, &meta);
+                                            &rel, &meta, NULL);
     if (st != PRDB_SDK_SQL_DISPATCH_OK) {
         mat_table_free(&meta);
         return st;

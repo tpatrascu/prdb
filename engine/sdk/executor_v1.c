@@ -1,4 +1,4 @@
-#include "prdb_sdk_executor_v1.h"
+#include "executor_scan_internal.h"
 #include "prdb_query_abi_payload_codecs.h"
 
 #include <string.h>
@@ -119,12 +119,13 @@ int32_t prdb_sdk_executor_get_workload_budgets_v1(
     return PRDB_SDK_EXECUTOR_OK;
 }
 
-int32_t prdb_sdk_executor_resolve_relation_v1(
+int32_t prdb_executor_resolve_relation_with_ids(
     const prdb_host_api_v1 *host, const uint8_t *schema, uint32_t schema_len,
     const uint8_t *relation, uint32_t relation_len, uint8_t *response,
     uint64_t response_capacity, uint64_t *response_len,
     prdb_sdk_executor_relation_v1 *out, uint32_t out_capacity,
-    prdb_sdk_sql_column_shape_v1 *columns, uint32_t column_capacity) {
+    prdb_sdk_sql_column_shape_v1 *columns, uint32_t column_capacity,
+    uint8_t (*column_ids)[16]) {
     uint8_t request[PRDB_EXECUTOR_RESOLVE_RELATION_REQUEST_HEADER_BYTES +
                     2 * PRDB_SDK_SQL_MAX_IDENTIFIER_BYTES];
     prdb_sdk_executor_relation_v1 result = {0};
@@ -157,9 +158,10 @@ int32_t prdb_sdk_executor_resolve_relation_v1(
                     response, response_capacity,
                     response_len);
     if (status != PRDB_SDK_EXECUTOR_OK) return status;
-    status = prdb_sdk_executor_decode_relation_v1(
+    status = prdb_executor_decode_relation_with_ids(
         response, *response_len, result.relation_id, result.executor_handle,
-        &name, &name_len, &column_count, sizeof(result), columns, column_capacity);
+        &name, &name_len, &column_count, sizeof(result), columns, column_capacity,
+        column_ids);
     if (status == PRDB_SDK_PLANNER_DECODE_UNAVAILABLE) return PRDB_SDK_EXECUTOR_UNAVAILABLE;
     if (status == PRDB_SDK_PLANNER_DECODE_RESPONSE_TOO_SMALL) return PRDB_SDK_EXECUTOR_RESPONSE_TOO_SMALL;
     if (status != PRDB_SDK_PLANNER_DECODE_OK) return PRDB_SDK_EXECUTOR_INVALID_PAYLOAD;
@@ -172,19 +174,40 @@ int32_t prdb_sdk_executor_resolve_relation_v1(
     return PRDB_SDK_EXECUTOR_OK;
 }
 
-int32_t prdb_sdk_executor_open_full_scan_v1(
+int32_t prdb_sdk_executor_resolve_relation_v1(
+    const prdb_host_api_v1 *host, const uint8_t *schema, uint32_t schema_len,
+    const uint8_t *relation, uint32_t relation_len, uint8_t *response,
+    uint64_t response_capacity, uint64_t *response_len,
+    prdb_sdk_executor_relation_v1 *out, uint32_t out_capacity,
+    prdb_sdk_sql_column_shape_v1 *columns, uint32_t column_capacity) {
+    return prdb_executor_resolve_relation_with_ids(
+        host, schema, schema_len, relation, relation_len, response,
+        response_capacity, response_len, out, out_capacity, columns,
+        column_capacity, NULL);
+}
+
+int32_t prdb_executor_open_projected_scan(
     const prdb_host_api_v1 *host, const uint8_t executor_handle[16],
-    uint8_t *response, uint64_t response_capacity, uint64_t *response_len,
-    uint8_t cursor_out[16]) {
-    uint8_t request[PRDB_EXECUTOR_OPEN_SCAN_REQUEST_HEADER_BYTES] = {0};
+    const uint8_t (*column_ids)[16], uint16_t column_count, uint8_t *request,
+    uint64_t request_capacity, uint8_t *response, uint64_t response_capacity,
+    uint64_t *response_len, uint8_t cursor_out[16]) {
+    const uint32_t header_bytes = PRDB_EXECUTOR_OPEN_SCAN_REQUEST_HEADER_BYTES;
+    const uint32_t request_len = header_bytes + (uint32_t)column_count * 16;
     uint8_t cursor[16];
-    int32_t status;
-    if (executor_handle == NULL || executor_handle[0] != 6 || cursor_out == NULL) {
+    if (executor_handle == NULL || executor_handle[0] != 6 || cursor_out == NULL ||
+        request == NULL || request_len > request_capacity ||
+        request_len > PRDB_QUERY_MAX_IPC_REQUEST_BYTES ||
+        column_count > PRDB_SDK_SQL_MAX_RELATION_COLUMNS) {
         return PRDB_SDK_EXECUTOR_INVALID_ARGUMENT;
     }
-    prdb_encode_executor_open_scan_request(request, executor_handle, 0);
-    status = invoke(host, PRDB_SDK_EXECUTOR_OP_OPEN_SCAN, request, sizeof(request),
-                    response, response_capacity, response_len);
+    prdb_encode_executor_open_scan_request(request, executor_handle, column_count);
+    if (!prdb_encode_executor_open_scan_request_column_ids(
+            request + header_bytes, request_len - header_bytes, column_ids,
+            column_count)) {
+        return PRDB_SDK_EXECUTOR_INVALID_ARGUMENT;
+    }
+    int32_t status = invoke(host, PRDB_SDK_EXECUTOR_OP_OPEN_SCAN, request,
+                            request_len, response, response_capacity, response_len);
     if (status != PRDB_SDK_EXECUTOR_OK) return status;
     if (!prdb_decode_executor_open_scan_response(
             response, (size_t)*response_len, cursor) || cursor[0] != 7) {
@@ -192,6 +215,16 @@ int32_t prdb_sdk_executor_open_full_scan_v1(
     }
     memcpy(cursor_out, cursor, 16);
     return PRDB_SDK_EXECUTOR_OK;
+}
+
+int32_t prdb_sdk_executor_open_full_scan_v1(
+    const prdb_host_api_v1 *host, const uint8_t executor_handle[16],
+    uint8_t *response, uint64_t response_capacity, uint64_t *response_len,
+    uint8_t cursor_out[16]) {
+    uint8_t request[PRDB_EXECUTOR_OPEN_SCAN_REQUEST_HEADER_BYTES];
+    return prdb_executor_open_projected_scan(
+        host, executor_handle, NULL, 0, request, sizeof(request), response,
+        response_capacity, response_len, cursor_out);
 }
 
 static int valid_range_bound(const prdb_sdk_value_v1 *bound) {

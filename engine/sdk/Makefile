@@ -230,10 +230,10 @@ $(SDK_SQL_GROUP_OBJECT): $(SDK_SQL_GROUP_SOURCE) $(INCLUDE_DIR)/prdb_sdk_sql_gro
 $(SDK_SQL_JOIN_OBJECT): $(SDK_SQL_JOIN_SOURCE) $(INCLUDE_DIR)/prdb_sdk_sql_join_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_v1.h $(INCLUDE_DIR)/prdb_sdk_value_v1.h | $(BUILD_DIR)
 	$(TCC) -Wall -Wextra -Werror -I"$(INCLUDE_DIR)" -c "$<" -o "$@"
 
-$(SDK_PLANNER_OBJECT): $(SDK_PLANNER_SOURCE) $(INCLUDE_DIR)/prdb_sdk_planner_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_v1.h $(INCLUDE_DIR)/prdb_sdk_batch_v1.h | $(BUILD_DIR)
+$(SDK_PLANNER_OBJECT): $(SDK_PLANNER_SOURCE) engine/sdk/executor_scan_internal.h $(INCLUDE_DIR)/prdb_sdk_planner_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_v1.h $(INCLUDE_DIR)/prdb_sdk_batch_v1.h | $(BUILD_DIR)
 	$(TCC) -Wall -Wextra -Werror -I"$(INCLUDE_DIR)" -c "$<" -o "$@"
 
-$(SDK_EXECUTOR_OBJECT): $(SDK_EXECUTOR_SOURCE) $(INCLUDE_DIR)/prdb_sdk_executor_v1.h $(INCLUDE_DIR)/prdb_query_abi_v1.h $(INCLUDE_DIR)/prdb_query_abi_constants.h $(QUERY_ABI_GENERATED_HEADERS) $(INCLUDE_DIR)/prdb_sdk_planner_v1.h $(INCLUDE_DIR)/prdb_sdk_batch_v1.h | $(BUILD_DIR)
+$(SDK_EXECUTOR_OBJECT): $(SDK_EXECUTOR_SOURCE) engine/sdk/executor_scan_internal.h $(INCLUDE_DIR)/prdb_sdk_executor_v1.h $(INCLUDE_DIR)/prdb_query_abi_v1.h $(INCLUDE_DIR)/prdb_query_abi_constants.h $(QUERY_ABI_GENERATED_HEADERS) $(INCLUDE_DIR)/prdb_sdk_planner_v1.h $(INCLUDE_DIR)/prdb_sdk_batch_v1.h | $(BUILD_DIR)
 	$(TCC) -Wall -Wextra -Werror -I"$(INCLUDE_DIR)" -c "$<" -o "$@"
 
 $(SDK_SQL_EXEC_OBJECT): $(SDK_SQL_EXEC_SOURCE) engine/sdk/sql_internal.h engine/sdk/sql_parameter_internal.h $(INCLUDE_DIR)/prdb_sdk_sql_exec_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_dml_v1.h $(INCLUDE_DIR)/prdb_query_abi_v1.h $(INCLUDE_DIR)/prdb_query_abi_constants.h $(INCLUDE_DIR)/prdb_sdk_spill_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_spill_sort_v1.h $(QUERY_ABI_GENERATED_HEADERS) $(INCLUDE_DIR)/prdb_sdk_executor_v1.h $(INCLUDE_DIR)/prdb_sdk_planner_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_order_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_copy_v1.h | $(BUILD_DIR)
@@ -296,7 +296,7 @@ $(SDK_SQL_PARSER_OBJECT): $(SDK_SQL_PARSER_SOURCE) engine/sdk/sql_ast_internal.h
 $(SDK_SQL_EXPR_OBJECT): $(SDK_SQL_EXPR_SOURCE) engine/sdk/sql_ast_internal.h | $(BUILD_DIR)
 	$(TCC) -Wall -Wextra -Werror -I"$(INCLUDE_DIR)" -c "$<" -o "$@"
 
-$(SDK_SQL_PLAN_EXEC_OBJECT): $(SDK_SQL_PLAN_EXEC_SOURCE) engine/sdk/sql_ast_internal.h $(INCLUDE_DIR)/prdb_sdk_sql_result_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_dispatch_v1.h $(INCLUDE_DIR)/prdb_sdk_planner_v1.h $(INCLUDE_DIR)/prdb_sdk_batch_v1.h | $(BUILD_DIR)
+$(SDK_SQL_PLAN_EXEC_OBJECT): $(SDK_SQL_PLAN_EXEC_SOURCE) engine/sdk/executor_scan_internal.h engine/sdk/sql_ast_internal.h $(INCLUDE_DIR)/prdb_sdk_sql_result_v1.h $(INCLUDE_DIR)/prdb_sdk_sql_dispatch_v1.h $(INCLUDE_DIR)/prdb_sdk_planner_v1.h $(INCLUDE_DIR)/prdb_sdk_batch_v1.h | $(BUILD_DIR)
 	$(TCC) -Wall -Wextra -Werror -I"$(INCLUDE_DIR)" -c "$<" -o "$@"
 
 $(SDK_SQL_SELECT_GROUP_OBJECT): $(SDK_SQL_SELECT_GROUP_SOURCE) engine/sdk/sql_internal.h | $(BUILD_DIR)
@@ -320,6 +320,7 @@ $(SDK_PIC_OBJECT_DIR):
 	mkdir -p "$@"
 
 $(SDK_PIC_OBJECT_DIR)/sql_exec_v1.o $(SDK_PIC_OBJECT_DIR)/sql_exec_group_v1.o $(SDK_PIC_OBJECT_DIR)/sql_exec_join_v1.o: engine/sdk/sql_parameter_internal.h
+$(addprefix $(SDK_PIC_OBJECT_DIR)/,planner_v1.o executor_v1.o sql_plan_exec_v1.o): engine/sdk/executor_scan_internal.h
 
 $(SDK_PIC_OBJECT_DIR)/%.o: engine/sdk/%.c $(wildcard $(INCLUDE_DIR)/*.h) | $(SDK_PIC_OBJECT_DIR)
 	$(SDK_CC) -Wall -Wextra -Werror $(SDK_CC_WARN_SUPPRESS) -fPIC $(SDK_CC_TARGET) $(SDK_CC_OPT) -I"$(INCLUDE_DIR)" -c "$<" -o "$@"

@@ -26,15 +26,6 @@ static void write_u32_be(uint8_t *p, uint32_t v) {
 static void write_u64_be(uint8_t *p, uint64_t v) {
     for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (56 - i * 8));
 }
-static void write_u32_le(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xff);
-    p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)(v >> 16);
-    p[3] = (uint8_t)(v >> 24);
-}
-static void write_u64_le(uint8_t *p, uint64_t v) {
-    for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (i * 8));
-}
 static uint16_t read_u16_be(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
@@ -52,7 +43,7 @@ typedef struct mock_col {
 } mock_col;
 
 typedef struct mock_cell {
-    uint8_t is_null;
+    uint8_t state;
     uint8_t type_code;
     uint8_t data[64];
     uint32_t len;
@@ -76,7 +67,16 @@ typedef struct mock_ctx {
     uint32_t table_count;
     uint32_t active_table;
     uint32_t scan_pos;
+    uint32_t scan_col_count;
+    uint8_t scan_cols[32];
+    uint32_t scan_page_limit;
+    uint8_t max_rows_per_reply;
+    uint8_t cancelled;
+    uint8_t close_calls;
+    uint8_t saw_scan_profile;
     uint32_t result_rows;
+    uint8_t last_result[512];
+    uint32_t last_result_len;
     uint32_t insert_count;
     uint32_t update_count;
     uint32_t delete_count;
@@ -128,17 +128,17 @@ static int32_t mock_executor_request(
     (void)req_len;
     if (op == PRDB_QUERY_HOST_OP_GET_WORKLOAD_BUDGETS) {
         memset(resp, 0, PRDB_QUERY_WORKLOAD_BUDGETS_WIRE_BYTES);
-        write_u32_le(resp + 0, 1);
-        write_u32_le(resp + 4, 16384);
-        write_u32_le(resp + 8, 65536);
-        write_u32_le(resp + 60, 100000);
-        write_u64_le(resp + 148, 64 * 1024 * 1024);
+        memcpy(resp, PRDB_QUERY_WORKLOAD_BUDGETS_MAGIC, 4);
+        write_u16_be(resp + 4, PRDB_QUERY_WORKLOAD_BUDGETS_VERSION);
+        write_u16_be(resp + 6, PRDB_QUERY_WORKLOAD_BUDGETS_WIRE_BYTES);
+        write_u32_be(resp + 8, 16384);
+        write_u32_be(resp + 64, ctx->scan_page_limit);
         *resp_len = PRDB_QUERY_WORKLOAD_BUDGETS_WIRE_BYTES;
         return PRDB_QUERY_CALLBACK_OK;
     }
     if (op == PRDB_IPC_OP_EXECUTOR_CHECK_CANCELLATION) {
         write_u16_be(resp, 1);
-        resp[2] = 0;
+        resp[2] = ctx->cancelled;
         *resp_len = 3;
         return PRDB_QUERY_CALLBACK_OK;
     }
@@ -195,6 +195,16 @@ static int32_t mock_executor_request(
         uint8_t tidx = (uint8_t)(req[3] - 1);
         ctx->active_table = tidx;
         ctx->scan_pos = 0;
+        uint16_t count = read_u16_be(req + 18);
+        assert(req_len == 20u + count * 16u);
+        assert(count <= ctx->tables[tidx].col_count);
+        ctx->scan_col_count = count == 0 ? ctx->tables[tidx].col_count : count;
+        for (uint32_t c = 0; c < ctx->scan_col_count; ++c) {
+            uint8_t id = count == 0 ? (uint8_t)(c + 1) : req[20 + c * 16u];
+            assert(id > 0 && id <= ctx->tables[tidx].col_count);
+            assert(c == 0 || ctx->scan_cols[c - 1] < id - 1);
+            ctx->scan_cols[c] = (uint8_t)(id - 1);
+        }
         write_u16_be(resp, 1);
         memset(resp + 2, 0, 16);
         resp[2] = PRDB_SDK_BATCH_CURSOR_TOKEN_KIND;
@@ -208,16 +218,17 @@ static int32_t mock_executor_request(
         uint64_t p = 0;
         write_u16_be(resp + p, PRDB_SDK_BATCH_WIRE_V1_VERSION); p += 2;
         uint16_t rem = (uint16_t)(tb->row_count - ctx->scan_pos);
-        if (rem > 128) rem = 128;
+        if (ctx->max_rows_per_reply != 0 && rem > ctx->max_rows_per_reply)
+            rem = ctx->max_rows_per_reply;
         uint8_t finished = (ctx->scan_pos + rem >= tb->row_count) ? 1 : 0;
         resp[p++] = finished;
-        write_u16_be(resp + p, rem); p += 2;
         if (!finished) {
             memset(resp + p, 0, 16);
             resp[p] = PRDB_SDK_BATCH_CURSOR_TOKEN_KIND;
             resp[p + 1] = tidx;
             p += 16;
         }
+        write_u16_be(resp + p, rem); p += 2;
         for (uint16_t r = 0; r < rem; ++r) {
             mock_row *row = &tb->rows[ctx->scan_pos + r];
             memset(resp + p, 0, 16);
@@ -225,11 +236,11 @@ static int32_t mock_executor_request(
             resp[p + 1] = tidx;
             resp[p + 2] = (uint8_t)(ctx->scan_pos + r);
             p += 16;
-            write_u16_be(resp + p, (uint16_t)tb->col_count); p += 2;
-            for (uint32_t c = 0; c < tb->col_count; ++c) {
-                mock_cell *cell = &row->cols[c];
-                if (cell->is_null) {
-                    resp[p++] = PRDB_SDK_VALUE_STATE_NULL;
+            write_u16_be(resp + p, (uint16_t)ctx->scan_col_count); p += 2;
+            for (uint32_t c = 0; c < ctx->scan_col_count; ++c) {
+                mock_cell *cell = &row->cols[ctx->scan_cols[c]];
+                if (cell->state != 0) {
+                    resp[p++] = cell->state;
                 } else {
                     resp[p++] = PRDB_SDK_VALUE_STATE_VALUE;
                     resp[p++] = cell->type_code;
@@ -245,6 +256,7 @@ static int32_t mock_executor_request(
         return PRDB_QUERY_CALLBACK_OK;
     }
     if (op == PRDB_IPC_OP_CLOSE_CURSOR) {
+        ++ctx->close_calls;
         write_u16_be(resp, 1);
         resp[2] = 0;
         *resp_len = 3;
@@ -286,8 +298,17 @@ static int32_t mock_executor_request(
 static int32_t mock_write_result(void *vctx, const uint8_t *bytes,
                                  uint64_t len) {
     mock_ctx *ctx = (mock_ctx *)vctx;
-    (void)bytes;
-    if (len >= 4 && memcmp(bytes, "SQLR", 4) == 0) ++ctx->result_rows;
+    if (len >= 4 && memcmp(bytes, "SQLR", 4) == 0) {
+        ++ctx->result_rows;
+        assert(len <= sizeof(ctx->last_result));
+        memcpy(ctx->last_result, bytes, len);
+        ctx->last_result_len = (uint32_t)len;
+        static const char profile[] = "rows=2 ipc=1 batches=1 scan_cols=3 batch_bytes=";
+        for (uint32_t i = 0; i + sizeof(profile) - 1 <= len; ++i) {
+            if (memcmp(bytes + i, profile, sizeof(profile) - 1) == 0)
+                ctx->saw_scan_profile = 1;
+        }
+    }
     return PRDB_QUERY_CALLBACK_OK;
 }
 
@@ -309,6 +330,20 @@ static void run_sql_ok(mock_ctx *ctx, const prdb_host_api_v1 *host,
         fprintf(stderr, "SQL FAILED (st=%d): %s\n", st, sql);
         assert(0);
     }
+}
+
+static void run_sql_error(mock_ctx *ctx, const prdb_host_api_v1 *host,
+                          const char *sql, int32_t expected) {
+    ctx->result_rows = 0;
+    ctx->failure_latched = 0;
+    int32_t status = prdb_sdk_sql_run_statement_v1(
+        host, (const uint8_t *)"bench", 5, (const uint8_t *)sql, strlen(sql),
+        NULL, 0, NULL, 0);
+    if (status != expected || !ctx->failure_latched || ctx->result_rows != 0) {
+        fprintf(stderr, "expected %d, got %d (latched=%u rows=%u): %s\n",
+                expected, status, ctx->failure_latched, ctx->result_rows, sql);
+    }
+    assert(status == expected && ctx->failure_latched && ctx->result_rows == 0);
 }
 
 int main(void) {
@@ -396,7 +431,7 @@ int main(void) {
         {"l_partkey", PRDB_SDK_VALUE_TYPE_INTEGER, 0, 0, 0},
         {"l_suppkey", PRDB_SDK_VALUE_TYPE_INTEGER, 0, 0, 0},
         {"l_quantity", PRDB_SDK_VALUE_TYPE_DECIMAL, 15, 2, 0},
-        {"l_extendedprice", PRDB_SDK_VALUE_TYPE_DECIMAL, 15, 2, 0},
+        {"l_extendedprice", PRDB_SDK_VALUE_TYPE_DECIMAL, 15, 2, 1},
         {"l_discount", PRDB_SDK_VALUE_TYPE_DECIMAL, 15, 2, 0},
         {"l_tax", PRDB_SDK_VALUE_TYPE_DECIMAL, 15, 2, 0},
         {"l_returnflag", PRDB_SDK_VALUE_TYPE_VARCHAR, 0, 0, 0},
@@ -539,7 +574,7 @@ int main(void) {
     tables[14].rows[0].cols[12] = cell_str("DELIVER IN PERSON");
     tables[14].rows[0].cols[13] = cell_str("AIR");
 
-    mock_ctx ctx = {tables, 15, 0, 0, 0, 0, 0, 0, 0};
+    mock_ctx ctx = {.tables = tables, .table_count = 15};
     prdb_host_api_v1 host = {0};
     host.struct_size = sizeof(host);
     host.abi_version = PRDB_QUERY_ABI_VERSION;
@@ -570,6 +605,52 @@ int main(void) {
     assert(ctx.result_rows == 1);
 
     /* TPC-H representative complex queries (Q1, Q2, Q4, Q6, Q7, Q11, Q13, Q14, Q15 CTE, Q16, Q19, Q22) */
+    const char *q6 = "SELECT SUM(l_extendedprice) FROM lineitem "
+                     "WHERE l_discount >= 0.04 AND l_quantity <= 25.00;";
+    tables[14].row_count = 2;
+    tables[14].rows[1] = tables[14].rows[0];
+    tables[14].rows[1].cols[4].state = PRDB_SDK_VALUE_STATE_NULL;
+    /* A redacted column outside the requested projection must stay unused. */
+    tables[14].rows[1].cols[6].state = PRDB_SDK_VALUE_STATE_REDACTED;
+    run_sql_ok(&ctx, &host, q6);
+    assert(ctx.result_rows == 1);
+    assert(ctx.scan_col_count == 3);
+    assert(ctx.scan_cols[0] == 3 && ctx.scan_cols[1] == 4 && ctx.scan_cols[2] == 5);
+    uint8_t expected_sum[16] = {0};
+    write_u64_be(expected_sum + 8, 100000);
+    assert(ctx.last_result_len >= sizeof(expected_sum));
+    assert(memcmp(ctx.last_result + ctx.last_result_len - sizeof(expected_sum),
+                  expected_sum, sizeof(expected_sum)) == 0);
+
+    char analyze_q6[256];
+    snprintf(analyze_q6, sizeof(analyze_q6), "EXPLAIN ANALYZE %s", q6);
+    run_sql_ok(&ctx, &host, analyze_q6);
+    assert(ctx.saw_scan_profile);
+
+    ctx.scan_page_limit = 1;
+    ctx.max_rows_per_reply = 1;
+    uint8_t close_calls = ctx.close_calls;
+    run_sql_error(&ctx, &host, q6, PRDB_SDK_SQL_DISPATCH_RESOURCE_ERROR);
+    assert(ctx.close_calls == close_calls + 1);
+    ctx.scan_page_limit = 2;
+    run_sql_ok(&ctx, &host, q6);
+    assert(ctx.result_rows == 1);
+    ctx.scan_page_limit = 0;
+    ctx.max_rows_per_reply = 0;
+    ctx.cancelled = 1;
+    run_sql_error(&ctx, &host, q6, PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR);
+    ctx.cancelled = 0;
+    tables[14].rows[1].cols[5].state = PRDB_SDK_VALUE_STATE_REDACTED;
+    run_sql_error(&ctx, &host, q6, PRDB_SDK_SQL_DISPATCH_EXECUTION_ERROR);
+    tables[14].row_count = 1;
+
+    run_sql_ok(&ctx, &host,
+               "SELECT l_returnflag, l_linestatus, COUNT(*), SUM(l_quantity), "
+               "AVG(l_extendedprice) FROM lineitem "
+               "GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag LIMIT 10;");
+    assert(ctx.result_rows == 1);
+    assert(ctx.scan_col_count == 4);
+
     run_sql_ok(&ctx, &host,
                "SELECT l_returnflag, l_linestatus, SUM(l_quantity) AS sum_qty, "
                "SUM(l_extendedprice) AS sum_base_price, "

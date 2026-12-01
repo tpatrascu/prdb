@@ -1,3 +1,4 @@
+#include "executor_scan_internal.h"
 #include "prdb_sdk_planner_v1.h"
 #include "prdb_query_abi_payload_codecs.h"
 
@@ -201,12 +202,13 @@ int32_t prdb_sdk_planner_decode_relation_v1(
     return PRDB_SDK_PLANNER_DECODE_OK;
 }
 
-int32_t prdb_sdk_executor_decode_relation_v1(
+int32_t prdb_executor_decode_relation_with_ids(
     const uint8_t *payload, uint64_t payload_len,
     uint8_t relation_id_out[16], uint8_t executor_handle_out[16],
     const uint8_t **name_out, uint32_t *name_len_out,
     uint32_t *column_count_out, uint32_t output_capacity,
-    prdb_sdk_sql_column_shape_v1 *columns, uint32_t column_capacity) {
+    prdb_sdk_sql_column_shape_v1 *columns, uint32_t column_capacity,
+    uint8_t (*column_ids)[16]) {
     uint32_t offset = 3;
     uint32_t column_count;
     uint8_t relation_id[16];
@@ -266,8 +268,12 @@ int32_t prdb_sdk_executor_decode_relation_v1(
     }
     offset += 2;
     for (uint32_t index = 0; index < column_count; ++index) {
+        uint32_t id_offset = offset;
         if (!validate_column(payload, payload_len, &offset, index, &columns[index])) {
             return PRDB_SDK_PLANNER_DECODE_INVALID_PAYLOAD;
+        }
+        if (column_ids != NULL) {
+            memcpy(column_ids[index], payload + id_offset, 16);
         }
     }
     memcpy(relation_id_out, relation_id, 16);
@@ -276,6 +282,18 @@ int32_t prdb_sdk_executor_decode_relation_v1(
     *name_len_out = name_len;
     *column_count_out = column_count;
     return PRDB_SDK_PLANNER_DECODE_OK;
+}
+
+int32_t prdb_sdk_executor_decode_relation_v1(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t relation_id_out[16], uint8_t executor_handle_out[16],
+    const uint8_t **name_out, uint32_t *name_len_out,
+    uint32_t *column_count_out, uint32_t output_capacity,
+    prdb_sdk_sql_column_shape_v1 *columns, uint32_t column_capacity) {
+    return prdb_executor_decode_relation_with_ids(
+        payload, payload_len, relation_id_out, executor_handle_out, name_out,
+        name_len_out, column_count_out, output_capacity, columns, column_capacity,
+        NULL);
 }
 
 static int planner_identifier(const uint8_t *value, uint32_t length) {

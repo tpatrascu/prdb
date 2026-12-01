@@ -222,6 +222,18 @@ The library has no direct statistics-maintenance interface. Host callbacks are a
 
 ## Authorization and Results
 
+The unified SQL executor can request a subset of a base relation's columns
+for a streaming SELECT. It derives that subset from the bound result,
+filter, grouping, aggregate, HAVING, and ordering expressions. The scan
+returns the subset in declared ordinal order. The executor retains the
+full shape for binding and uses it for scans whose dependencies cannot be
+enumerated, including expressions with subqueries. Storage still evaluates
+row and cell policies against the original tuple and emits only the requested
+sanitized fields. A live continuation at the statement's scan page limit
+fails the statement. In `EXPLAIN ANALYZE`, sequential scan counters include
+the rows delivered in fetched batches, the actual column count, and the total
+encoded batch response bytes.
+
 Execute against the authorized view: invisible rows are absent and cells are `VALUE`, `NULL`, or `REDACTED`. Projection may return redaction markers. Supported predicates requiring redacted inputs fail rather than treating redaction as null or false. SQL null logic remains distinct from redaction. Define evaluation order and error behavior before optimization rules are added.
 
 SQL result encoding must preserve redaction as a distinct state. User code must treat statement batches as provisional until statement success, because an error may arise after partial output. A statement error invalidates its stream and aborts the invocation transaction; user code cannot recover and commit earlier writes. Separately, the external client treats all emitted invocation output as provisional until confirmed durable commit. Neither boundary proves the honesty of arbitrary user code. Limits and pagination must not become authorization proofs or justify hidden-value pushdown.
