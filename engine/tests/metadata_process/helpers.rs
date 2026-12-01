@@ -367,8 +367,6 @@ pub struct InteractiveTestInstance {
     pub _gateway: ChildGuard,
     pub admin_credentials_path: std::path::PathBuf,
     pub admin_user: String,
-    pub sdk_library: std::path::PathBuf,
-    pub include_dir: std::path::PathBuf,
 }
 
 impl InteractiveTestInstance {
@@ -450,6 +448,8 @@ impl InteractiveTestInstance {
             "nixos-x86_64-glibc-2.42",
             "--allowed-dependency",
             "libc.so.6",
+            "--default-sdk-release",
+            "1",
             "--retention-seconds",
             "3600",
             "--max-rows",
@@ -525,12 +525,6 @@ impl InteractiveTestInstance {
             .ok_or("gateway listen line had an unexpected prefix")?
             .parse()?;
 
-        let sdk_release_dir = std::env::var_os("PRDB_TEST_INSTALLED_SDK_RELEASE_DIR")
-            .map(std::path::PathBuf::from)
-            .ok_or("PRDB_TEST_INSTALLED_SDK_RELEASE_DIR is required for interactive SQL")?;
-        let sdk_library = sdk_release_dir.join("libprdb_sql.so.1");
-        let include_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
-
         Ok(Self {
             root,
             _cleanup: cleanup,
@@ -539,8 +533,6 @@ impl InteractiveTestInstance {
             _gateway: gateway,
             admin_credentials_path,
             admin_user: admin_user.to_owned(),
-            sdk_library,
-            include_dir,
         })
     }
 
@@ -628,18 +620,6 @@ impl InteractiveTestInstance {
             schema,
             "--scope",
             scope_path.to_str().ok_or("non-UTF-8 scope path")?,
-            "--sdk-library",
-            self.sdk_library.to_str().ok_or("non-UTF-8 sdk path")?,
-            "--include-dir",
-            self.include_dir.to_str().ok_or("non-UTF-8 include path")?,
-            "--sdk-release",
-            "1",
-            "--cpu-baseline",
-            "x86_64-v1",
-            "--runtime-profile",
-            "nixos-x86_64-glibc-2.42",
-            "--compiler-identity",
-            "TinyCC interactive SQL e2e",
         ]);
         for (user, path) in credential_profiles {
             command.arg("--credential-profile").arg(format!(

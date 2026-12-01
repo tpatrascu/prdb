@@ -436,6 +436,8 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
         "x86_64-v1",
         "--runtime-profile",
         "nixos-x86_64-glibc-2.42",
+        "--default-sdk-release",
+        "1",
         "--retention-seconds",
         "3600",
         "--max-rows",
@@ -586,12 +588,6 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
             std::fs::Permissions::from_mode(0o600),
         )?;
         let sql_address = address.to_string();
-        let sdk_release_dir = std::env::var_os("PRDB_TEST_INSTALLED_SDK_RELEASE_DIR")
-            .map(std::path::PathBuf::from)
-            .ok_or("PRDB_TEST_INSTALLED_SDK_RELEASE_DIR is required for interactive SQL")?;
-        let sql_sdk = sdk_release_dir.join("libprdb_sql.so.1");
-        let include_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
-
         let interactive_admin_credentials_path = root.join("interactive-admin.cred");
         write_client_credentials(
             &interactive_admin_credentials_path,
@@ -652,20 +648,6 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
                 requested_scope_path
                     .to_str()
                     .ok_or("interactive scope path is not UTF-8")?,
-                "--sdk-library",
-                sql_sdk.to_str().ok_or("SQL SDK path is not UTF-8")?,
-                "--include-dir",
-                include_dir
-                    .to_str()
-                    .ok_or("SQL SDK include path is not UTF-8")?,
-                "--sdk-release",
-                "1",
-                "--cpu-baseline",
-                "x86_64-v1",
-                "--runtime-profile",
-                "nixos-x86_64-glibc-2.42",
-                "--compiler-identity",
-                "TinyCC interactive SQL process integration",
                 "--parameters",
                 parameters_path
                     .to_str()
@@ -750,20 +732,6 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
                 requested_scope_path
                     .to_str()
                     .ok_or("interactive scope path is not UTF-8")?,
-                "--sdk-library",
-                sql_sdk.to_str().ok_or("SQL SDK path is not UTF-8")?,
-                "--include-dir",
-                include_dir
-                    .to_str()
-                    .ok_or("SQL SDK include path is not UTF-8")?,
-                "--sdk-release",
-                "1",
-                "--cpu-baseline",
-                "x86_64-v1",
-                "--runtime-profile",
-                "nixos-x86_64-glibc-2.42",
-                "--compiler-identity",
-                "TinyCC interactive uncertain COMMIT fixture",
                 "--parameters",
                 parameters_path
                     .to_str()
@@ -802,20 +770,6 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
                 requested_scope_path
                     .to_str()
                     .ok_or("interactive scope path is not UTF-8")?,
-                "--sdk-library",
-                sql_sdk.to_str().ok_or("SQL SDK path is not UTF-8")?,
-                "--include-dir",
-                include_dir
-                    .to_str()
-                    .ok_or("SQL SDK include path is not UTF-8")?,
-                "--sdk-release",
-                "1",
-                "--cpu-baseline",
-                "x86_64-v1",
-                "--runtime-profile",
-                "nixos-x86_64-glibc-2.42",
-                "--compiler-identity",
-                "TinyCC interactive uncertain START fixture",
                 "--parameters",
                 parameters_path
                     .to_str()
@@ -877,20 +831,6 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
                 requested_scope_path
                     .to_str()
                     .ok_or("interactive scope path is not UTF-8")?,
-                "--sdk-library",
-                sql_sdk.to_str().ok_or("SQL SDK path is not UTF-8")?,
-                "--include-dir",
-                include_dir
-                    .to_str()
-                    .ok_or("SQL SDK include path is not UTF-8")?,
-                "--sdk-release",
-                "1",
-                "--cpu-baseline",
-                "x86_64-v1",
-                "--runtime-profile",
-                "nixos-x86_64-glibc-2.42",
-                "--compiler-identity",
-                "TinyCC interactive uncertain transaction package fixture",
                 "--parameters",
                 parameters_path
                     .to_str()
@@ -944,20 +884,6 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
                 requested_scope_path
                     .to_str()
                     .ok_or("interactive scope path is not UTF-8")?,
-                "--sdk-library",
-                sql_sdk.to_str().ok_or("SQL SDK path is not UTF-8")?,
-                "--include-dir",
-                include_dir
-                    .to_str()
-                    .ok_or("SQL SDK include path is not UTF-8")?,
-                "--sdk-release",
-                "1",
-                "--cpu-baseline",
-                "x86_64-v1",
-                "--runtime-profile",
-                "nixos-x86_64-glibc-2.42",
-                "--compiler-identity",
-                "TinyCC interactive uncertain BEGIN fixture",
             ])
             .output()?;
         let begin_proxy_result = begin_proxy.join().unwrap();
@@ -1004,20 +930,6 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
                 requested_scope_path
                     .to_str()
                     .ok_or("interactive scope path is not UTF-8")?,
-                "--sdk-library",
-                sql_sdk.to_str().ok_or("SQL SDK path is not UTF-8")?,
-                "--include-dir",
-                include_dir
-                    .to_str()
-                    .ok_or("SQL SDK include path is not UTF-8")?,
-                "--sdk-release",
-                "1",
-                "--cpu-baseline",
-                "x86_64-v1",
-                "--runtime-profile",
-                "nixos-x86_64-glibc-2.42",
-                "--compiler-identity",
-                "TinyCC interactive uncertain ROLLBACK fixture",
             ])
             .output()?;
         let rollback_proxy_result = rollback_proxy.join().unwrap();
@@ -1063,20 +975,6 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
                 requested_scope_path
                     .to_str()
                     .ok_or("interactive scope path is not UTF-8")?,
-                "--sdk-library",
-                sql_sdk.to_str().ok_or("SQL SDK path is not UTF-8")?,
-                "--include-dir",
-                include_dir
-                    .to_str()
-                    .ok_or("SQL SDK include path is not UTF-8")?,
-                "--sdk-release",
-                "1",
-                "--cpu-baseline",
-                "x86_64-v1",
-                "--runtime-profile",
-                "nixos-x86_64-glibc-2.42",
-                "--compiler-identity",
-                "TinyCC interactive uncertain DDL fixture",
             ])
             .output()?;
         let ddl_proxy_result = ddl_proxy.join().unwrap();
@@ -2228,12 +2126,13 @@ pub(super) fn authenticated_metadata_and_admin_lifecycle_cross_gateway_and_super
                 && grant.target_id == *column_id
         })
     }));
-    assert!(!table_wide_grants.records.iter().any(|grant| {
+    assert!(table_wide_grants.records.iter().any(|grant| {
         grant.grantee_id == member_user.identity_id
             && grant.privilege
                 == prdb_engine::metadata_discovery::AdministrativeGrantPrivilege::Select
             && grant.target_scope
                 == prdb_engine::metadata_discovery::AdministrativeGrantTargetScope::Object
+            && grant.target_id == ddl_table.table_id
     }));
     let added_column = admin.add_column(
         ddl_table.table_id,
