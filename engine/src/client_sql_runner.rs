@@ -44,9 +44,9 @@ pub enum AutocommitOutcome {
 /// Coarse latency breakdown for one `run_autocommit_sql_with_timing` call,
 /// for benchmark instrumentation only -- phases are measured from the
 /// client's perspective and are not wired into any server-side metric.
-/// When a conflict is retried, every retried attempt's time is folded into
-/// `start_and_drain`, so the sum still reflects true end-to-end latency.
-#[derive(Debug, Clone, Copy, Default)]
+/// Phase timings accumulate across attempts. End-to-end latency also includes
+/// work outside the phases, such as retry backoff and statement encoding.
+#[derive(Debug, Default)]
 pub struct AutocommitTiming {
     /// TCP connect + HELLO + AUTH handshake (only paid when a persistent
     /// connection isn't reused).
@@ -54,10 +54,20 @@ pub struct AutocommitTiming {
     /// PREPARE + parameter/SQL-text chunk upload(s) + SEAL, across every
     /// attempt.
     pub upload_and_seal: Duration,
-    /// Local receipt write/fsync, every START round trip, and draining to
-    /// the terminal outcome (i.e. waiting for the server's durable commit),
-    /// across every attempt including backoff sleeps.
+    /// File and directory sync time for the START receipt.
+    pub receipt_sync: Duration,
+    /// START and result drain, including outcome reconciliation and
+    /// non-sync receipt work.
     pub start_and_drain: Duration,
+    /// Correlation IDs for sealed attempts, including conflicts.
+    invocation_ids: [[u8; 16]; MAX_CONFLICT_ATTEMPTS as usize],
+    attempt_count: usize,
+}
+
+impl AutocommitTiming {
+    pub fn invocation_ids(&self) -> &[[u8; 16]] {
+        &self.invocation_ids[..self.attempt_count]
+    }
 }
 
 /// Connect-or-reuse, upload, start, and drain one autocommit SQL-text
@@ -151,17 +161,17 @@ pub fn run_autocommit_sql_with_timing(
     timing.connect_and_auth = connect_started.elapsed();
 
     let mut client_dropped = false;
-    let start_started = Instant::now();
-
     let outcome_result = retry_autocommit_conflict(
         MAX_CONFLICT_ATTEMPTS,
-        |_attempt_number| -> Result<AutocommitOutcome, String> {
+        |attempt_number| -> Result<AutocommitOutcome, String> {
+            let upload_started = Instant::now();
             let mut upload = client.upload_sql_text_and_seal(
                 requested_scope,
                 parameters,
                 &sql_data,
                 deadline_ms,
             );
+            timing.upload_and_seal += upload_started.elapsed();
             if was_reused && matches!(upload, Err(ClientSubmitError::Io(_))) {
                 // The held connection went stale (e.g. an idle-timeout close
                 // between calls, or the server restarting); drop it and
@@ -172,21 +182,27 @@ pub fn run_autocommit_sql_with_timing(
                 // it in place would make every subsequent call reuse a
                 // socket already known to be dead.
                 let mut secret_copy = *master_secret;
-                match SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
-                    address,
-                    token_id,
-                    &mut secret_copy,
-                    io_timeout,
-                ) {
+                let retry_connect_started = Instant::now();
+                let fresh =
+                    SubmissionClient::connect_repository_interactive_authenticated_with_timeout(
+                        address,
+                        token_id,
+                        &mut secret_copy,
+                        io_timeout,
+                    );
+                timing.connect_and_auth += retry_connect_started.elapsed();
+                match fresh {
                     Ok(fresh_client) => {
                         client = fresh_client;
                         was_reused = false;
+                        let upload_started = Instant::now();
                         upload = client.upload_sql_text_and_seal(
                             requested_scope,
                             parameters,
                             &sql_data,
                             deadline_ms,
                         );
+                        timing.upload_and_seal += upload_started.elapsed();
                     }
                     Err(error) => {
                         client_dropped = true;
@@ -195,26 +211,33 @@ pub fn run_autocommit_sql_with_timing(
                 }
             }
             let invocation_id = upload.map_err(|error| error.to_string())?;
-            match client.start(invocation_id, receipt) {
-                Ok(mut started) => drain_to_terminal(&mut started),
-                Err(ClientSubmitError::OutcomeUncertain(_)) => {
-                    client_dropped = true;
-                    reconcile_uncertain_start(
-                        address,
-                        token_id,
-                        &master_secret,
-                        io_timeout,
-                        invocation_id,
-                        deadline_ms,
-                    )
-                }
-                Err(error) => Err(error.to_string()),
-            }
+            timing.attempt_count = attempt_number as usize;
+            timing.invocation_ids[timing.attempt_count - 1] = invocation_id;
+            let start_started = Instant::now();
+            let mut receipt_sync = Duration::ZERO;
+            let outcome =
+                match client.start_with_receipt_timing(invocation_id, receipt, &mut receipt_sync) {
+                    Ok(mut started) => drain_to_terminal(&mut started),
+                    Err(ClientSubmitError::OutcomeUncertain(_)) => {
+                        client_dropped = true;
+                        reconcile_uncertain_start(
+                            address,
+                            token_id,
+                            &master_secret,
+                            io_timeout,
+                            invocation_id,
+                            deadline_ms,
+                        )
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+            timing.receipt_sync += receipt_sync;
+            timing.start_and_drain += start_started.elapsed().saturating_sub(receipt_sync);
+            outcome
         },
         |outcome| matches!(outcome, AutocommitOutcome::Conflict),
         |_attempt_number, _max_attempts| {},
     );
-    timing.start_and_drain = start_started.elapsed();
     parameters.fill(0);
 
     if !client_dropped {

@@ -873,10 +873,21 @@ impl SubmissionClient {
         invocation_id: [u8; 16],
         receipt_path: &std::path::Path,
     ) -> Result<StartedInvocation<'_>, ClientSubmitError> {
+        let mut receipt_sync = Duration::ZERO;
+        self.start_with_receipt_timing(invocation_id, receipt_path, &mut receipt_sync)
+    }
+
+    pub(crate) fn start_with_receipt_timing(
+        &mut self,
+        invocation_id: [u8; 16],
+        receipt_path: &std::path::Path,
+        receipt_sync: &mut Duration,
+    ) -> Result<StartedInvocation<'_>, ClientSubmitError> {
         if self.started_invocations.contains(&invocation_id) {
             return Err(ClientSubmitError::InvalidResponse);
         }
-        write_start_receipt(receipt_path, invocation_id)?;
+        let timing = write_start_receipt_timed(receipt_path, invocation_id)?;
+        *receipt_sync += timing.file_sync + timing.directory_sync.unwrap_or_default();
         self.started_invocations.insert(invocation_id);
         let request_id = self.next_request_id;
         let payload = format!("{{\"invocation_id\":\"{}\"}}", lower_hex(&invocation_id));

@@ -507,6 +507,7 @@ pub fn observe_executor_relay_and_finalize_gateway_with_optimizer_planner_observ
 where
     O: Fn(u16, u64) + Send + Sync,
 {
+    let observation_started = std::time::Instant::now();
     let observation = observe_executor_and_relay_results_with_optimizer_planner_observer(
         executor,
         invocation,
@@ -514,6 +515,13 @@ where
         start_request_id,
         optimizer_planner_observer,
     );
+    if crate::copy_timing::enabled() {
+        eprintln!(
+            "prdb_work id={:032x} worker_and_relay_us={}",
+            u128::from_be_bytes(invocation.invocation_id()),
+            observation_started.elapsed().as_micros()
+        );
+    }
     match observation {
         Ok(status) if status.success() => {
             match finalize_gateway_invocation_and_send_terminal(

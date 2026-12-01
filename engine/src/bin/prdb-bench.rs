@@ -3,9 +3,9 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1418,11 +1418,125 @@ struct QueryStats {
     latencies_us: Vec<u64>,
     errors: u64,
     logged_err: bool,
-    /// Populated only by `--workload micro-insert`: per-call client-side
-    /// phase breakdown, for attributing where latency goes.
+    drained: u64,
     connect_us: Vec<u64>,
     upload_us: Vec<u64>,
+    receipt_sync_us: Vec<u64>,
     start_us: Vec<u64>,
+}
+
+#[derive(Default)]
+struct MeasurementWindow(OnceLock<(Instant, Instant)>);
+
+impl MeasurementWindow {
+    fn is_finished(&self, now: Instant) -> bool {
+        self.0.get().is_some_and(|&(_, end)| now >= end)
+    }
+
+    fn includes(&self, started: Instant) -> bool {
+        self.0
+            .get()
+            .is_some_and(|&(begin, end)| begin <= started && started < end)
+    }
+}
+
+struct QuerySample<'a> {
+    name: &'a str,
+    user: &'a str,
+    workload: &'a str,
+    sql: &'a [u8],
+    started: Instant,
+    finished: Instant,
+    outcome: Result<
+        (
+            prdb_engine::client_sql_runner::AutocommitOutcome,
+            prdb_engine::client_sql_runner::AutocommitTiming,
+        ),
+        String,
+    >,
+}
+
+fn record_query_sample(
+    stats: &Mutex<BTreeMap<String, QueryStats>>,
+    logger: &QueryLogger,
+    window: &MeasurementWindow,
+    sample: QuerySample<'_>,
+) -> bool {
+    let QuerySample {
+        name,
+        user,
+        workload,
+        sql,
+        started,
+        finished,
+        outcome,
+    } = sample;
+    let elapsed_us = finished.duration_since(started).as_micros() as u64;
+    let measured = window.includes(started);
+    let drained = window.is_finished(finished);
+    let (outcome, timing) = match outcome {
+        Ok((outcome, timing)) => (Ok(outcome), Some(timing)),
+        Err(error) => (Err(error), None),
+    };
+    let result = autocommit_result(outcome);
+    if let Ok(mut log) = logger.lock() {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis());
+        let status = if result.is_ok() { "OK" } else { "ERR" };
+        let _ = write!(
+            log,
+            "[{ts_ms}] phase={name} user={user} workload={workload} status={status} elapsed_ms={:.3} measured={measured} drained={drained}",
+            elapsed_us as f64 / 1000.0
+        );
+        if let Some(timing) = &timing {
+            let _ = write!(
+                log,
+                " connect_us={} upload_us={} receipt_sync_us={} start_and_drain_us={} invocation_ids=",
+                timing.connect_and_auth.as_micros(),
+                timing.upload_and_seal.as_micros(),
+                timing.receipt_sync.as_micros(),
+                timing.start_and_drain.as_micros()
+            );
+            for (index, id) in timing.invocation_ids().iter().enumerate() {
+                let separator = if index == 0 { "" } else { "," };
+                let _ = write!(log, "{separator}{:032x}", u128::from_be_bytes(*id));
+            }
+        }
+        let _ = writeln!(log, "\n{}", String::from_utf8_lossy(sql));
+        let _ = log.flush();
+    }
+    let mut stats = stats.lock().unwrap();
+    let entry = stats.entry(name.to_owned()).or_default();
+    if let Err(error) = &result {
+        if !entry.logged_err {
+            entry.logged_err = true;
+            eprintln!("prdb-bench: first error for {name}: {error}");
+        }
+    }
+    if measured {
+        entry.drained += u64::from(drained);
+        if result.is_ok() {
+            entry.latencies_us.push(elapsed_us);
+            if let Some(timing) = timing {
+                entry
+                    .connect_us
+                    .push(timing.connect_and_auth.as_micros() as u64);
+                entry
+                    .upload_us
+                    .push(timing.upload_and_seal.as_micros() as u64);
+                entry
+                    .receipt_sync_us
+                    .push(timing.receipt_sync.as_micros() as u64);
+                entry
+                    .start_us
+                    .push(timing.start_and_drain.as_micros() as u64);
+            }
+        } else {
+            entry.errors += 1;
+        }
+    }
+    result.is_ok()
 }
 
 /// Collapse the runner's outcome variants into the `Ok(())`/`Err(reason)`
@@ -1449,48 +1563,63 @@ fn autocommit_result(
     }
 }
 
-/// Print the engine's own commit-latency histograms (populated from every
-/// commit across the whole instance, not just this benchmark run), so
-/// before/after comparisons of commit-path changes have a number that isn't
-/// polluted by client-side connection/process overhead. Bucket boundaries are
-/// fixed by the server: <=1ms, <=5ms, <=10ms, <=50ms, <=100ms, >100ms.
-fn print_commit_latency_histogram(admin_credentials: &Path, address: std::net::SocketAddr) {
+/// Cumulative service counters. A before/after pair includes warmup and drain;
+/// concurrent traffic against this instance also contributes.
+type CommitHistograms = [[u64; 6]; 2];
+
+fn read_commit_histograms(
+    admin_credentials: &Path,
+    address: std::net::SocketAddr,
+) -> Result<CommitHistograms, String> {
     use prdb_engine::client_credentials::read_client_credentials;
     use prdb_engine::client_submit::AdminClient;
 
-    let mut admin_creds = match read_client_credentials(admin_credentials) {
-        Ok(creds) => creds,
-        Err(e) => {
-            eprintln!("prdb-bench: failed to read admin credentials for histogram: {e}");
-            return;
-        }
-    };
-    let mut admin = match AdminClient::connect_authenticated(
+    let mut credentials =
+        read_client_credentials(admin_credentials).map_err(|error| error.to_string())?;
+    let mut admin = AdminClient::connect_authenticated(
         address,
-        admin_creds.token_id,
-        &mut admin_creds.token_secret,
-    ) {
-        Ok(admin) => admin,
-        Err(e) => {
-            eprintln!("prdb-bench: failed to connect for commit-latency histogram: {e}");
-            return;
+        credentials.token_id,
+        &mut credentials.token_secret,
+    )
+    .map_err(|error| error.to_string())?;
+    let page = admin
+        .list_runtime_invocations_page(1, None)
+        .map_err(|error| error.to_string())?;
+    Ok([
+        page.invocation_commit_latency_buckets,
+        page.invocation_redb_write_acquisition_buckets,
+    ])
+}
+
+fn commit_histogram_delta(
+    before: CommitHistograms,
+    after: CommitHistograms,
+) -> Option<CommitHistograms> {
+    let mut delta = [[0; 6]; 2];
+    for (family, (previous, current)) in delta.iter_mut().zip(before.into_iter().zip(after)) {
+        for (bucket, (a, b)) in family.iter_mut().zip(previous.into_iter().zip(current)) {
+            *bucket = b.checked_sub(a)?;
         }
-    };
-    match admin.list_runtime_invocations_page(1, None) {
-        Ok(page) => {
+    }
+    Some(delta)
+}
+
+fn print_commit_histogram_delta(
+    before: Result<CommitHistograms, String>,
+    after: Result<CommitHistograms, String>,
+) {
+    match before.and_then(|before| {
+        commit_histogram_delta(before, after?)
+            .ok_or_else(|| "server counters decreased during the run".to_owned())
+    }) {
+        Ok([commit, acquisition]) => {
             println!(
-                "\nEngine commit-latency histogram (bucket upper bounds: <=1ms <=5ms <=10ms <=50ms <=100ms >100ms):"
+                "\nEngine commit-latency histogram delta, including warmup and drain (<=1ms <=5ms <=10ms <=50ms <=100ms >100ms):"
             );
-            println!(
-                "  commit_latency:           {:?}",
-                page.invocation_commit_latency_buckets
-            );
-            println!(
-                "  redb_write_acquisition:   {:?}",
-                page.invocation_redb_write_acquisition_buckets
-            );
+            println!("  commit_latency:           {commit:?}");
+            println!("  redb_write_acquisition:   {acquisition:?}");
         }
-        Err(e) => eprintln!("prdb-bench: failed to read commit-latency histogram: {e}"),
+        Err(error) => eprintln!("prdb-bench: engine histogram delta unavailable: {error}"),
     }
 }
 
@@ -1502,7 +1631,7 @@ fn percentile(sorted: &[u64], pct: f64) -> u64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-/// Print one `--workload micro-insert` client-side phase's p50/p95/p99, in
+/// Print a client-side phase's p50/p95/p99, in
 /// microseconds (these durations are too short for the millisecond-rounded
 /// columns the main table uses).
 fn print_phase_breakdown(samples_us: &mut [u64], label: &str) {
@@ -1803,6 +1932,10 @@ fn run_provision() -> Result<(), String> {
 /// against the same loaded data never clobber each other.
 fn run_test() -> Result<(), String> {
     let cfg = parse_run_test_args()?;
+    let measure_length = Duration::from_secs(cfg.duration_secs);
+    if Instant::now().checked_add(measure_length).is_none() {
+        return Err("measurement duration too large".to_owned());
+    }
     let run_dir = cfg.run_dir.clone();
     let query_dir = run_dir.join("queries");
     let oltp_creds = run_dir.join("oltp.creds");
@@ -1843,14 +1976,14 @@ fn run_test() -> Result<(), String> {
     let (oltp_paths, olap_paths) = write_query_files(&query_dir)?;
 
     let stats: Arc<Mutex<BTreeMap<String, QueryStats>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let record = Arc::new(AtomicBool::new(false));
+    let window = Arc::new(MeasurementWindow::default());
     let mut handles = Vec::new();
 
     let bench_address: std::net::SocketAddr = cfg
         .address
         .parse()
         .map_err(|e| format!("invalid --address {}: {e}", cfg.address))?;
+    let histograms_before = read_commit_histograms(&cfg.admin_credentials, bench_address);
 
     if cfg.workload == WorkloadMode::Mixed || cfg.workload == WorkloadMode::Tpcc {
         let (warehouses, _, _) = dataset_sizes(provisioned_size_gb, oltp_threads);
@@ -1873,8 +2006,7 @@ fn run_test() -> Result<(), String> {
             let receipt_path = test_dir.join(format!("bench_oltp_receipt_t{tid}.receipt"));
             let stats_c = Arc::clone(&stats);
             let logger_c = Arc::clone(&logger);
-            let stop_c = Arc::clone(&stop);
-            let rec_c = Arc::clone(&record);
+            let window_c = Arc::clone(&window);
 
             handles.push(thread::spawn(move || {
                 let credentials =
@@ -1894,15 +2026,18 @@ fn run_test() -> Result<(), String> {
                     .collect();
                 let mut idx = 0usize;
                 let mut persistent = None;
-                while !stop_c.load(Ordering::Relaxed) {
+                while !window_c.is_finished(Instant::now()) {
                     let (qname, sql) = &queries[idx % queries.len()];
                     idx += 1;
                     let call_credentials = prdb_engine::client_protocol::ClientCredentials {
                         token_id,
                         token_secret: *token_secret,
                     };
-                    let t0 = Instant::now();
-                    let outcome = prdb_engine::client_sql_runner::run_autocommit_sql(
+                    let started = Instant::now();
+                    if window_c.is_finished(started) {
+                        break;
+                    }
+                    let outcome = prdb_engine::client_sql_runner::run_autocommit_sql_with_timing(
                         bench_address,
                         call_credentials,
                         "bench",
@@ -1913,33 +2048,21 @@ fn run_test() -> Result<(), String> {
                         60_000,
                         &mut persistent,
                     );
-                    let elapsed_us = t0.elapsed().as_micros() as u64;
-                    let res = autocommit_result(outcome);
-                    log_query(
+                    let finished = Instant::now();
+                    if !record_query_sample(
+                        &stats_c,
                         &logger_c,
-                        qname,
-                        "bench_oltp_user",
-                        "operational",
-                        elapsed_us,
-                        res.is_ok(),
-                        &String::from_utf8_lossy(sql),
-                    );
-                    if let Err(ref e) = res {
-                        let mut map = stats_c.lock().unwrap();
-                        let entry = map.entry((*qname).to_owned()).or_default();
-                        if !entry.logged_err {
-                            entry.logged_err = true;
-                            eprintln!("prdb-bench: first error for {qname}: {e}");
-                        }
-                        if rec_c.load(Ordering::Relaxed) {
-                            entry.errors += 1;
-                        }
-                    } else if rec_c.load(Ordering::Relaxed) {
-                        let mut map = stats_c.lock().unwrap();
-                        let entry = map.entry((*qname).to_owned()).or_default();
-                        entry.latencies_us.push(elapsed_us);
-                    }
-                    if res.is_err() {
+                        &window_c,
+                        QuerySample {
+                            name: qname,
+                            user: "bench_oltp_user",
+                            workload: "operational",
+                            sql: sql,
+                            started,
+                            finished,
+                            outcome,
+                        },
+                    ) {
                         thread::sleep(WORKER_ERROR_BACKOFF);
                     }
                 }
@@ -1955,8 +2078,7 @@ fn run_test() -> Result<(), String> {
             let receipt_path = test_dir.join(format!("bench_olap_receipt_t{tid}.receipt"));
             let stats_c = Arc::clone(&stats);
             let logger_c = Arc::clone(&logger);
-            let stop_c = Arc::clone(&stop);
-            let rec_c = Arc::clone(&record);
+            let window_c = Arc::clone(&window);
 
             handles.push(thread::spawn(move || {
                 let credentials =
@@ -1976,15 +2098,18 @@ fn run_test() -> Result<(), String> {
                     .collect();
                 let mut idx = 0usize;
                 let mut persistent = None;
-                while !stop_c.load(Ordering::Relaxed) {
+                while !window_c.is_finished(Instant::now()) {
                     let (qname, sql) = &queries[idx % queries.len()];
                     idx += 1;
                     let call_credentials = prdb_engine::client_protocol::ClientCredentials {
                         token_id,
                         token_secret: *token_secret,
                     };
-                    let t0 = Instant::now();
-                    let outcome = prdb_engine::client_sql_runner::run_autocommit_sql(
+                    let started = Instant::now();
+                    if window_c.is_finished(started) {
+                        break;
+                    }
+                    let outcome = prdb_engine::client_sql_runner::run_autocommit_sql_with_timing(
                         bench_address,
                         call_credentials,
                         "bench",
@@ -1995,33 +2120,21 @@ fn run_test() -> Result<(), String> {
                         600_000,
                         &mut persistent,
                     );
-                    let elapsed_us = t0.elapsed().as_micros() as u64;
-                    let res = autocommit_result(outcome);
-                    log_query(
+                    let finished = Instant::now();
+                    if !record_query_sample(
+                        &stats_c,
                         &logger_c,
-                        qname,
-                        "bench_olap_user",
-                        "analytical",
-                        elapsed_us,
-                        res.is_ok(),
-                        &String::from_utf8_lossy(sql),
-                    );
-                    if let Err(ref e) = res {
-                        let mut map = stats_c.lock().unwrap();
-                        let entry = map.entry((*qname).to_owned()).or_default();
-                        if !entry.logged_err {
-                            entry.logged_err = true;
-                            eprintln!("prdb-bench: first error for {qname}: {e}");
-                        }
-                        if rec_c.load(Ordering::Relaxed) {
-                            entry.errors += 1;
-                        }
-                    } else if rec_c.load(Ordering::Relaxed) {
-                        let mut map = stats_c.lock().unwrap();
-                        let entry = map.entry((*qname).to_owned()).or_default();
-                        entry.latencies_us.push(elapsed_us);
-                    }
-                    if res.is_err() {
+                        &window_c,
+                        QuerySample {
+                            name: qname,
+                            user: "bench_olap_user",
+                            workload: "analytical",
+                            sql: sql,
+                            started,
+                            finished,
+                            outcome,
+                        },
+                    ) {
                         thread::sleep(WORKER_ERROR_BACKOFF);
                     }
                 }
@@ -2036,8 +2149,7 @@ fn run_test() -> Result<(), String> {
         let receipt_path = test_dir.join("bench_micro_insert_receipt.receipt");
         let stats_c = Arc::clone(&stats);
         let logger_c = Arc::clone(&logger);
-        let stop_c = Arc::clone(&stop);
-        let rec_c = Arc::clone(&record);
+        let window_c = Arc::clone(&window);
 
         handles.push(thread::spawn(move || {
             let credentials = match prdb_engine::client_credentials::read_client_credentials(&creds)
@@ -2061,7 +2173,7 @@ fn run_test() -> Result<(), String> {
                 .as_micros() as u64;
             let mut next_key: u64 = 10_000_000_000u64 + (salt % 1_000_000_000);
             let mut persistent = None;
-            while !stop_c.load(Ordering::Relaxed) {
+            while !window_c.is_finished(Instant::now()) {
                 let mut sql = String::from("INSERT INTO h_orders VALUES ");
                 for row in 0..batch_rows {
                     if row > 0 {
@@ -2080,61 +2192,36 @@ fn run_test() -> Result<(), String> {
                     token_id,
                     token_secret: *token_secret,
                 };
-                let t0 = Instant::now();
-                let outcome_and_timing =
-                    prdb_engine::client_sql_runner::run_autocommit_sql_with_timing(
-                        bench_address,
-                        call_credentials,
-                        "bench",
-                        sql.as_bytes(),
-                        &scope_bytes,
-                        &receipt_path,
-                        &mut [],
-                        60_000,
-                        &mut persistent,
-                    );
-                let elapsed_us = t0.elapsed().as_micros() as u64;
-                let (outcome, timing) = match outcome_and_timing {
-                    Ok((outcome, timing)) => (Ok(outcome), Some(timing)),
-                    Err(e) => (Err(e), None),
-                };
-                let res = autocommit_result(outcome);
-                log_query(
-                    &logger_c,
-                    qname,
-                    "bench_micro_insert_user",
-                    "operational",
-                    elapsed_us,
-                    res.is_ok(),
-                    &sql,
-                );
-                if let Err(ref e) = res {
-                    let mut map = stats_c.lock().unwrap();
-                    let entry = map.entry(qname.to_owned()).or_default();
-                    if !entry.logged_err {
-                        entry.logged_err = true;
-                        eprintln!("prdb-bench: first error for {qname}: {e}");
-                    }
-                    if rec_c.load(Ordering::Relaxed) {
-                        entry.errors += 1;
-                    }
-                } else if rec_c.load(Ordering::Relaxed) {
-                    let mut map = stats_c.lock().unwrap();
-                    let entry = map.entry(qname.to_owned()).or_default();
-                    entry.latencies_us.push(elapsed_us);
-                    if let Some(timing) = timing {
-                        entry
-                            .connect_us
-                            .push(timing.connect_and_auth.as_micros() as u64);
-                        entry
-                            .upload_us
-                            .push(timing.upload_and_seal.as_micros() as u64);
-                        entry
-                            .start_us
-                            .push(timing.start_and_drain.as_micros() as u64);
-                    }
+                let started = Instant::now();
+                if window_c.is_finished(started) {
+                    break;
                 }
-                if res.is_err() {
+                let outcome = prdb_engine::client_sql_runner::run_autocommit_sql_with_timing(
+                    bench_address,
+                    call_credentials,
+                    "bench",
+                    sql.as_bytes(),
+                    &scope_bytes,
+                    &receipt_path,
+                    &mut [],
+                    60_000,
+                    &mut persistent,
+                );
+                let finished = Instant::now();
+                if !record_query_sample(
+                    &stats_c,
+                    &logger_c,
+                    &window_c,
+                    QuerySample {
+                        name: qname,
+                        user: "bench_micro_insert_user",
+                        workload: "operational",
+                        sql: sql.as_bytes(),
+                        started,
+                        finished,
+                        outcome,
+                    },
+                ) {
                     thread::sleep(WORKER_ERROR_BACKOFF);
                 }
             }
@@ -2143,15 +2230,22 @@ fn run_test() -> Result<(), String> {
 
     println!("prdb-bench: warming up for {}s...", cfg.warmup_secs);
     thread::sleep(Duration::from_secs(cfg.warmup_secs));
-    record.store(true, Ordering::Release);
+    let measure_start = Instant::now();
+    let measure_end = measure_start
+        .checked_add(measure_length)
+        .ok_or("measurement duration too large")?;
+    window
+        .0
+        .set((measure_start, measure_end))
+        .expect("set once");
     println!("prdb-bench: measuring for {}s...", cfg.duration_secs);
-    thread::sleep(Duration::from_secs(cfg.duration_secs));
-    stop.store(true, Ordering::Release);
+    thread::sleep(measure_end.saturating_duration_since(Instant::now()));
 
     for h in handles {
         let _ = h.join();
     }
 
+    let histograms_after = read_commit_histograms(&cfg.admin_credentials, bench_address);
     let mut map = stats.lock().unwrap();
     println!(
         "\n{:<24} {:>8} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10}",
@@ -2167,21 +2261,22 @@ fn run_test() -> Result<(), String> {
         let p99 = percentile(&st.latencies_us, 0.99) as f64 / 1000.0;
         let max = st.latencies_us.last().copied().unwrap_or(0) as f64 / 1000.0;
         println!(
-            "{:<24} {:>8} {:>8} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
-            name, cnt, st.errors, min, p50, p95, p99, max
+            "{:<24} {:>8} {:>8} {:>8} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
+            name, cnt, st.errors, st.drained, min, p50, p95, p99, max
         );
         json_entries.push(format!(
-            "  \"{name}\": {{\"count\": {cnt}, \"errors\": {}, \"min_ms\": {min:.3}, \"p50_ms\": {p50:.3}, \"p95_ms\": {p95:.3}, \"p99_ms\": {p99:.3}, \"max_ms\": {max:.3}}}",
-            st.errors
+            "  \"{name}\": {{\"count\": {cnt}, \"errors\": {}, \"drained\": {}, \"min_ms\": {min:.3}, \"p50_ms\": {p50:.3}, \"p95_ms\": {p95:.3}, \"p99_ms\": {p99:.3}, \"max_ms\": {max:.3}}}",
+            st.errors, st.drained
         ));
         if !st.connect_us.is_empty() {
             print_phase_breakdown(&mut st.connect_us, "connect+auth");
             print_phase_breakdown(&mut st.upload_us, "upload+seal");
+            print_phase_breakdown(&mut st.receipt_sync_us, "receipt sync");
             print_phase_breakdown(&mut st.start_us, "start+drain");
         }
     }
 
-    print_commit_latency_histogram(&cfg.admin_credentials, bench_address);
+    print_commit_histogram_delta(histograms_before, histograms_after);
 
     let results_path = test_dir.join("results.json");
     let mut f = File::create(&results_path).map_err(|e| e.to_string())?;
@@ -2190,4 +2285,35 @@ fn run_test() -> Result<(), String> {
     println!("Query log written to {}", query_log_path.display());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod measurement_tests {
+    use super::*;
+
+    #[test]
+    fn measurement_membership_uses_dispatch_time_and_excludes_end() {
+        let window = MeasurementWindow::default();
+        let warmup = Instant::now();
+        let begin = warmup + Duration::from_secs(5);
+        let end = begin + Duration::from_secs(60);
+        assert!(!window.includes(warmup));
+        window.0.set((begin, end)).unwrap();
+        assert!(!window.includes(warmup));
+        assert!(window.includes(begin));
+        assert!(window.includes(end - Duration::from_nanos(1)));
+        assert!(!window.includes(end));
+        assert!(window.is_finished(end));
+    }
+
+    #[test]
+    fn cumulative_histograms_preserve_families_and_reject_a_reset() {
+        let before = [[2, 1, 0, 0, 0, 0], [0, 1, 2, 0, 0, 0]];
+        let after = [[3, 5, 0, 0, 0, 0], [0, 1, 9, 0, 0, 0]];
+        assert_eq!(
+            commit_histogram_delta(before, after),
+            Some([[1, 4, 0, 0, 0, 0], [0, 0, 7, 0, 0, 0]])
+        );
+        assert_eq!(commit_histogram_delta(after, before), None);
+    }
 }
