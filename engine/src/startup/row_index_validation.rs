@@ -6,9 +6,9 @@ use crate::schema::{INDEX_NAMES, INDEXES, RELATION_NAMES, ROW_INDEXES, ROWS};
 use crate::tuple::decode_tuple;
 use redb::{ReadTransaction, ReadableTable};
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
 
 /// Worker count for the point-lookup-heavy passes in [`validate_indexes`].
 /// Each pass is dominated by random-access reads against other tables
@@ -341,8 +341,7 @@ pub(super) fn validate_indexes(
                 let table_id: [u8; 16] = row_key[..16]
                     .try_into()
                     .map_err(|_| StartupError::InvalidRow)?;
-                let row =
-                    RowRecord::decode(value.value()).map_err(|_| StartupError::InvalidRow)?;
+                let row = RowRecord::decode(value.value()).map_err(|_| StartupError::InvalidRow)?;
                 let index_ids = indexes_by_table.get(&table_id).cloned().unwrap_or_default();
                 Ok((row_key, row.row_version, row.payload, index_ids))
             })();

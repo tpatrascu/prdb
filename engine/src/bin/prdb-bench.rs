@@ -3,8 +3,8 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1508,11 +1508,11 @@ fn record_query_sample(
     }
     let mut stats = stats.lock().unwrap();
     let entry = stats.entry(name.to_owned()).or_default();
-    if let Err(error) = &result {
-        if !entry.logged_err {
-            entry.logged_err = true;
-            eprintln!("prdb-bench: first error for {name}: {error}");
-        }
+    if let Err(error) = &result
+        && !entry.logged_err
+    {
+        entry.logged_err = true;
+        eprintln!("prdb-bench: first error for {name}: {error}");
     }
     if measured {
         entry.drained += u64::from(drained);
@@ -2057,7 +2057,7 @@ fn run_test() -> Result<(), String> {
                             name: qname,
                             user: "bench_oltp_user",
                             workload: "operational",
-                            sql: sql,
+                            sql,
                             started,
                             finished,
                             outcome,
@@ -2129,7 +2129,7 @@ fn run_test() -> Result<(), String> {
                             name: qname,
                             user: "bench_olap_user",
                             workload: "analytical",
-                            sql: sql,
+                            sql,
                             started,
                             finished,
                             outcome,

@@ -3,8 +3,8 @@ use prdb_engine::bootstrap::{
 };
 use prdb_engine::catalog::decode_registered_envelope;
 use prdb_engine::credentials::hash_token_secret;
-use prdb_engine::ipc::{IpcFrame, read_frame, write_frame};
 use prdb_engine::index_locator::IndexLocator;
+use prdb_engine::ipc::{IpcFrame, read_frame, write_frame};
 use prdb_engine::metadata::EngineMetadata;
 use prdb_engine::schema::{CATALOG, ENGINE_META, ENGINE_TABLE_NAMES, INDEXES};
 use prdb_engine::startup::{StartupError, validate_persisted_records};
