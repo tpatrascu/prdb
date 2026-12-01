@@ -2,9 +2,10 @@ use super::*;
 use crate::authorization::SanitizedCell;
 use crate::metadata_discovery::{
     AuthorizedPlanRelation, AuthorizedRelationDescription, EXECUTOR_ROW_HANDLE_TOKEN_KIND,
-    EXECUTOR_SCAN_CURSOR_TOKEN_KIND, ExecutorRowHandle, ExecutorScanCursor,
+    EXECUTOR_SCAN_CURSOR_TOKEN_KIND, ExecutorRowHandle, ExecutorScanCursor, MAX_COLUMNS_PER_PAGE,
     MAX_EXECUTOR_BATCH_CANDIDATES, MAX_EXECUTOR_ROW_HANDLES, MAX_RELATION_HANDLES,
-    RELATION_HANDLE_TOKEN_KIND, ResolvedRelationHandle,
+    MAX_RELATIONS_PER_PAGE, MAX_SCHEMAS_PER_PAGE, RELATION_HANDLE_TOKEN_KIND,
+    ResolvedRelationHandle,
 };
 use crate::overlay::RowId;
 use crate::tuple::{FieldPatch, ScalarValue};
@@ -667,9 +668,10 @@ impl ExecutorMetadataConnection<'_, '_> {
                 BuiltinInformationSchemaRelation::Schemata,
                 BuiltinInformationSchemaCursor::Schemata(cursor),
             ) => {
-                let page = self
-                    .transaction
-                    .scan_information_schema_schemata(max_scanned, cursor)?;
+                let page = self.transaction.scan_information_schema_schemata(
+                    max_scanned.min(MAX_SCHEMAS_PER_PAGE),
+                    cursor,
+                )?;
                 (
                     page.rows
                         .into_iter()
@@ -683,9 +685,10 @@ impl ExecutorMetadataConnection<'_, '_> {
                 BuiltinInformationSchemaRelation::Tables,
                 BuiltinInformationSchemaCursor::Tables(cursor),
             ) => {
-                let page = self
-                    .transaction
-                    .scan_information_schema_tables(max_scanned, cursor)?;
+                let page = self.transaction.scan_information_schema_tables(
+                    max_scanned.min(MAX_RELATIONS_PER_PAGE),
+                    cursor,
+                )?;
                 (
                     page.rows
                         .into_iter()
@@ -705,9 +708,10 @@ impl ExecutorMetadataConnection<'_, '_> {
                 BuiltinInformationSchemaRelation::Columns,
                 BuiltinInformationSchemaCursor::Columns(cursor),
             ) => {
-                let page = self
-                    .transaction
-                    .scan_information_schema_columns(max_scanned, cursor)?;
+                let page = self.transaction.scan_information_schema_columns(
+                    max_scanned.min(MAX_COLUMNS_PER_PAGE),
+                    cursor,
+                )?;
                 (
                     page.rows
                         .into_iter()

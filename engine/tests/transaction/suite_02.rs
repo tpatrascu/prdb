@@ -521,7 +521,15 @@ pub(super) fn information_schema_virtual_scans_round_trip_through_executor_ipc()
         }
 
         let mut collected = Vec::new();
-        for relation_name in ["schemata", "tables", "columns"] {
+        let scan_limit = prdb_engine::metadata_discovery::MAX_EXECUTOR_BATCH_CANDIDATES as u16;
+        for (relation_name, max_scanned) in [
+            ("schemata", 1),
+            ("tables", 1),
+            ("columns", 1),
+            ("schemata", scan_limit),
+            ("tables", scan_limit),
+            ("columns", scan_limit),
+        ] {
             let response = exchange!(
                 Operation::ResolveRelation,
                 ResolveRelationRequest {
@@ -556,7 +564,7 @@ pub(super) fn information_schema_virtual_scans_round_trip_through_executor_ipc()
                     Operation::NextBatch,
                     NextBatchRequest {
                         cursor: cursor.clone(),
-                        max_scanned: 1,
+                        max_scanned,
                         max_bytes: 4096,
                     }
                     .encode()
@@ -579,6 +587,7 @@ pub(super) fn information_schema_virtual_scans_round_trip_through_executor_ipc()
     let collected = client_task
         .join()
         .expect("executor IPC scan sequence completes");
+    assert_eq!(collected[..3], collected[3..]);
 
     let schemata = &collected[0].1;
     assert_eq!(
