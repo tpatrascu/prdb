@@ -133,14 +133,11 @@ impl<'db> InvocationTransaction<'db> {
                         table: table_id,
                         row,
                     };
-                    let record =
-                        RowRecord::decode(&raw_bytes).map_err(TransactionError::CorruptRow)?;
-                    let tuple = decode_tuple(
-                        projection.columns,
-                        projection.schema_version,
-                        &record.payload,
-                    )
-                    .map_err(TransactionError::Tuple)?;
+                    let (_, payload) = RowRecord::decode_parts(&raw_bytes)
+                        .map_err(TransactionError::CorruptRow)?;
+                    let tuple =
+                        decode_tuple(projection.columns, projection.schema_version, payload)
+                            .map_err(TransactionError::Tuple)?;
                     if unconditional_allow {
                         let cells = tuple
                             .values
@@ -187,33 +184,33 @@ impl<'db> InvocationTransaction<'db> {
                         table: table_id,
                         row: *row,
                     };
-                    let decoded_snapshot = if let Some(raw_bytes) = snapshot_map.get(row) {
-                        Some(RowRecord::decode(raw_bytes).map_err(TransactionError::CorruptRow)?)
+                    let fetched_row;
+                    let raw_snapshot = if let Some(raw_bytes) = snapshot_map.get(row) {
+                        Some(raw_bytes.as_slice())
                     } else {
-                        self.pinned_snapshot()?
+                        fetched_row = self
+                            .pinned_snapshot()?
                             .get(&row_key(id))
-                            .map_err(|error| TransactionError::Storage(error.to_string()))?
-                            .map(|bytes| RowRecord::decode(&bytes))
-                            .transpose()
-                            .map_err(TransactionError::CorruptRow)?
+                            .map_err(|error| TransactionError::Storage(error.to_string()))?;
+                        fetched_row.as_deref()
                     };
+                    let snapshot_payload = raw_snapshot
+                        .map(|bytes| RowRecord::decode_parts(bytes).map(|(_, payload)| payload))
+                        .transpose()
+                        .map_err(TransactionError::CorruptRow)?;
                     let payload =
-                        match self.overlay.read_for_actor(&id, self.principal_id, |_| {
-                            decoded_snapshot
-                                .as_ref()
-                                .map(|record| record.payload.as_slice())
-                        })? {
+                        match self
+                            .overlay
+                            .read_for_actor(&id, self.principal_id, |_| snapshot_payload)?
+                        {
                             Some(
                                 ResolvedRow::OverlayValue(bytes)
                                 | ResolvedRow::SnapshotValue(bytes),
-                            ) => Some(bytes.to_vec()),
-                            None => None,
+                            ) => bytes,
+                            None => continue,
                         };
-                    let Some(payload) = payload else {
-                        continue;
-                    };
                     let tuple =
-                        decode_tuple(projection.columns, projection.schema_version, &payload)
+                        decode_tuple(projection.columns, projection.schema_version, payload)
                             .map_err(TransactionError::Tuple)?;
                     if unconditional_allow {
                         let cells = tuple

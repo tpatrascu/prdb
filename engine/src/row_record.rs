@@ -52,6 +52,16 @@ impl RowRecord {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, RowRecordError> {
+        let (row_version, payload) = Self::decode_parts(bytes)?;
+        Ok(Self {
+            row_version,
+            payload: payload.to_vec(),
+        })
+    }
+
+    /// Validate the stored envelope while leaving the payload in its input
+    /// buffer. Callers must still decode it against the pinned tuple schema.
+    pub(crate) fn decode_parts(bytes: &[u8]) -> Result<(u64, &[u8]), RowRecordError> {
         if bytes.len() < HEADER_LEN {
             return Err(RowRecordError::InvalidLength);
         }
@@ -76,9 +86,29 @@ impl RowRecord {
         if HEADER_LEN.checked_add(payload_len) != Some(bytes.len()) {
             return Err(RowRecordError::InvalidLength);
         }
-        Ok(Self {
-            row_version,
-            payload: bytes[HEADER_LEN..].to_vec(),
-        })
+        Ok((row_version, &bytes[HEADER_LEN..]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validated_payload_borrows_the_input_buffer() {
+        let encoded = RowRecord {
+            row_version: 42,
+            payload: vec![1, 2, 3],
+        }
+        .encode()
+        .unwrap();
+        let (version, payload) = RowRecord::decode_parts(&encoded).unwrap();
+        assert_eq!(version, 42);
+        assert_eq!(payload, &[1, 2, 3]);
+        assert_eq!(payload.as_ptr(), encoded[HEADER_LEN..].as_ptr());
+        assert_eq!(
+            RowRecord::decode_parts(&encoded[..encoded.len() - 1]),
+            Err(RowRecordError::InvalidLength)
+        );
     }
 }

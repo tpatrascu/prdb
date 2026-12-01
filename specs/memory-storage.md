@@ -6,6 +6,10 @@ redb owns database page caches, copy-on-write page versions, read-transaction pi
 
 A redb read transaction anchors the invocation's committed snapshot. Its guards/borrows stay inside trusted storage and must not outlive the transaction. Copy and decode values into engine-owned typed representations only as needed; never pass guards, mapped bytes, redb handles, or database pointers to the gateway, executor, or optimizer.
 
+Sequential scans validate the stored row envelope and decode the tuple
+directly from the bounded snapshot page or private overlay buffer. The
+borrow ends after decoding. Only owned, sanitized cells reach executor IPC.
+
 ## Transaction Memory
 
 Each active invocation owns a bounded private overlay keyed by table/row identity: insert, field patch, or delete plus the expected base row version, schema/policy dependencies, and write generation. Copy validated IPC input into this overlay; do not retain pointers into client or executor buffers. Sequential SQL statements read the snapshot plus the invocation's own successful overlay.
