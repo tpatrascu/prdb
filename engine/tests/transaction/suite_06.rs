@@ -227,7 +227,10 @@ pub(super) fn unique_constraint_uses_its_backing_index_for_invocation_writes()
                 id(245),
                 vec![SanitizedCell::Value(benchmark_value("alternate duplicate"))],
             ),
-            (id(243), vec![SanitizedCell::Value(benchmark_value("duplicate"))]),
+            (
+                id(243),
+                vec![SanitizedCell::Value(benchmark_value("duplicate"))]
+            ),
         ]),
         "limited scans must preserve index-key order when row IDs sort differently"
     );
