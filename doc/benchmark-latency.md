@@ -19,3 +19,23 @@ Install a disposable benchmark instance with
 apply to SQL queries as well as COPY. Use the same setting throughout a
 comparison. The histogram delta printed at the end of the run includes warmup
 and drain and applies to all traffic against the instance during that period.
+
+## Comparing scan changes
+
+Use the same provisioned instance, pinned release profile, and dataset for
+each build. Record the hashes of the supervisor, executor, benchmark client,
+and SQL SDK before each trial. Keep benchmark state on local storage as
+described in the [repository test setup](../AGENTS.md#test-data-outside-the-nfs-checkout).
+
+Run `tpcc` and `tpch` in isolation, then run `mixed` with one worker of
+each class. Use the same warmup and measurement windows for each comparison.
+Keep the 360-second run for comparison with the original benchmark, then
+repeat long enough to collect at least ten measured completions each for Q1
+and Q6. Compare actual counts and latencies in `queries.log`, since
+percentiles from one or two completions do not describe the tail.
+
+Use `prdb-client interactive-sql` with the benchmark users and scopes to
+capture `EXPLAIN ANALYZE`. The sequential scan's `scan_cols` and
+`batch_bytes` fields measure the actual executor responses. Compare the
+results of the ordinary SELECT statements too. The engine's plan timings and
+the benchmark client's end-to-end timings measure different intervals.

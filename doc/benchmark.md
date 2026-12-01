@@ -43,6 +43,9 @@ Once the load finishes, `provision` stops the instance, runs `prdb-maintain comp
 
 ## Running a Benchmark: `run_benchmark.sh run-test`
 
+See [measuring benchmark latency](benchmark-latency.md) for phase timings
+and how to compare runs.
+
 ```sh
 engine/tools/run_benchmark.sh run-test demo --workload mixed --oltp-threads 4 --olap-threads 2 --duration-secs 60 --warmup-secs 5
 ```
