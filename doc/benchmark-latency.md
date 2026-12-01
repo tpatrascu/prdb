@@ -68,8 +68,21 @@ window. One new-order request and the measured Q1 completed during drain.
 Correlated server logs attribute 84.178 s for Q1 and 148.080 s for Q6 to worker
 execution and result relay. Commit took 8.6 ms and 5.1 ms, respectively.
 
+The 360-second window and three 900-second repeats produced ten measured
+completions each for Q1 and Q6. The pooled p50 was 129.756 s for Q1 and
+138.667 s for Q6. Mixed TPC-C throughput ranged from 6.67 to 7.67 successful
+completions per second during the measurement windows. No request errors
+were logged during warmup, measurement, or drain.
+
 The [fixture generator](../engine/src/bin/prdb-bench.rs) assigns every
 `lineitem` a discount of 0.05 and a quantity of 5, 10, 15, or 20. Every row
 therefore qualifies for Q6. The baseline's sequential scan reads the table,
 the filter admits every row, and `SUM` returns `1,220,161,000.00`. This
 fixture gives a filter index no rows to skip.
+
+The baseline Q13 returned 20 groups but omitted orders 4, 6, 11, and 14.
+Separate interactive SQL probes confirmed that the orders exist and that
+order 4 has four lineitems. The limited index scan returned its candidates
+in row-ID order, so the streaming join could stop before reaching some of
+the smallest keys. The optimized-build comparison checks that Q13 returns
+orders 1 through 20, each with a count of four.
