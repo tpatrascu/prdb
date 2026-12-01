@@ -298,7 +298,7 @@ fn insert_unvalidatable_index_entry(database: &Database) {
     let write = database.begin_write().unwrap();
     {
         let mut table = write.open_table(INDEXES).unwrap();
-        let key = vec![0xAB; 33];
+        let key = [0xAB; 33];
         let locator = IndexLocator {
             row_id: [0xCD; 16],
             row_version: 1,

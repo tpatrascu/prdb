@@ -10,12 +10,13 @@ use super::helpers::*;
 pub(super) fn planner_stream_estimates_same_typed_decimal_column_predicate()
 -> Result<(), Box<dyn std::error::Error>> {
     use prdb_engine::authorization::{Effect, Expr, Operation, Subject};
+    use prdb_engine::executor_ipc::ResolveRelationRequest;
     use prdb_engine::ipc::{IpcFrame, Operation as IpcOperation};
     use prdb_engine::optimizer_ir::{BoundColumn, BoundColumnRef, BoundExpr, Comparison};
     use prdb_engine::planner_ipc::{
-        DescribePlanRelationsRequest, DescribePlanRelationsResponse, EstimatePredicateRequest,
-        EstimatePredicateResponse, EstimateScanRequest, EstimateScanResponse, EstimateScansRequest,
-        EstimateScansResponse, serve_planner,
+        DescribePlanRelationsRequest, DescribePlanRelationsResponse, DescribeRelationResponse,
+        EstimatePredicateRequest, EstimatePredicateResponse, EstimateScanRequest,
+        EstimateScanResponse, EstimateScansRequest, EstimateScansResponse, serve_planner,
     };
     use prdb_engine::storage_manager::{
         CreatePolicyRequest, CreateTableRequest, ObjectGrantPrivilege, ObjectGrantTarget,
@@ -334,12 +335,32 @@ pub(super) fn planner_stream_estimates_same_typed_decimal_column_predicate()
                 .map(|relation| relation.relation.name.as_str()),
             Some("typed_observations")
         );
-        assert!(described.entries[0].handle.is_some());
+        assert!(described.entries[0].handle.is_none());
+        assert_eq!(described.entries[0].response.visible_rows_estimate, Some(3));
         assert!(described.entries[1].handle.is_none());
         assert!(described.entries[1].response.relation.is_none());
         assert!(described.entries[2].handle.is_none());
         assert!(described.entries[2].response.relation.is_none());
         assert_eq!(described.entries[1], described.entries[2]);
+        // The exact-population fast path closes its handle. Open a dedicated
+        // handle for the following column summary on this same snapshot.
+        prdb_engine::ipc::write_frame(
+            &mut client,
+            &IpcFrame {
+                operation: IpcOperation::DescribeRelation as u16,
+                request_id: 3,
+                payload: ResolveRelationRequest {
+                    schema_name: "planner_decimal".to_owned(),
+                    relation_name: "typed_observations".to_owned(),
+                }
+                .encode()?,
+            },
+        )?;
+        let response = prdb_engine::ipc::read_frame(&mut client)?
+            .ok_or("planner stream closed before handle resolution")?;
+        let (planner_handle, _) = DescribeRelationResponse::decode(&response.payload)?
+            .table
+            .ok_or("expected an admitted planner handle")?;
         let mut concurrent_writer = storage.begin_invocation(id(0xbe), actor, 9_999, 1, 128)?;
         concurrent_writer.stage_put(
             prdb_engine::overlay::RowId {
@@ -374,10 +395,10 @@ pub(super) fn planner_stream_estimates_same_typed_decimal_column_predicate()
             &mut client,
             &IpcFrame {
                 operation: IpcOperation::EstimateScans as u16,
-                request_id: 3,
+                request_id: 4,
                 payload: EstimateScansRequest {
                     entries: vec![EstimateScanRequest {
-                        handle: described.entries[0].handle.clone().unwrap(),
+                        handle: planner_handle,
                         column_ids: vec![table.column_ids[0]],
                     }],
                 }
@@ -410,7 +431,7 @@ pub(super) fn planner_stream_estimates_same_typed_decimal_column_predicate()
             &mut client,
             &IpcFrame {
                 operation: IpcOperation::EstimateScan as u16,
-                request_id: 4,
+                request_id: 5,
                 payload: EstimatePredicateRequest::from_bound_expr(
                     "planner_decimal".to_owned(),
                     "typed_observations".to_owned(),
