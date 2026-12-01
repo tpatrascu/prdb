@@ -223,6 +223,18 @@ for path in "${runtime_files[@]}"; do supervisor_args+=(--runtime-read-execute "
 for dep in "${dependencies[@]}"; do supervisor_args+=(--allowed-dependency "$dep"); done
 env_escape_words() { local out= item; for item in "$@"; do [[ -z "$out" ]] || out+='\ '; out+=$item; done; printf '%s' "$out"; }
 
+# Cargo's release binaries can carry a RUNPATH into a checkout-local linker
+# output directory. Worker processes clear their environment, so set each
+# installed binary's RUNPATH to the exact runtime directories used by its
+# Landlock allowlist instead of relying on the host ld.so cache.
+declare -A runtime_dir_seen=()
+for path in "${runtime_files[@]}"; do runtime_dir_seen["$(dirname -- "$path")"]=1; done
+runtime_library_path=$(IFS=:; printf '%s' "${!runtime_dir_seen[*]}")
+command -v patchelf >/dev/null || die 'patchelf is required to set the installed runtime library path'
+for bin in "${instance_binaries[@]}"; do
+    patchelf --set-rpath "$runtime_library_path" "$exec_root/$bin"
+done
+
 {
     printf 'PRDB_SUPERVISOR_ARGS=%s\n' "$(env_escape_words "${supervisor_args[@]}")"
     printf 'PRDB_AUDIT_JSONL_PATH=%s\n' "$state_root/audit.jsonl"

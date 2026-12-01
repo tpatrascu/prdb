@@ -243,6 +243,10 @@ cmd_update() {
     mapfile -t runtime_files < <(ldd "$bin_dir/prdb-executor" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u)
     mapfile -t gateway_files < <(ldd "$bin_dir/prdb-gateway" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u)
     ((${#runtime_files[@]} && ${#gateway_files[@]})) || die 'could not resolve rebuilt runtime libraries'
+    local -A runtime_dir_seen=()
+    for path in "${runtime_files[@]}" "${gateway_files[@]}"; do runtime_dir_seen["$(dirname -- "$path")"]=1; done
+    local runtime_library_path
+    runtime_library_path=$(IFS=:; printf '%s' "${!runtime_dir_seen[*]}")
     for path in "${runtime_files[@]}"; do refreshed_supervisor_args+=(--runtime-read-execute "$path"); done
     local -A traverse_seen=()
     add_ancestors() {
@@ -274,6 +278,7 @@ cmd_update() {
     echo "$PROG: redeploying binaries and SDK library for instance '$name' only (other instances are unaffected)..."
     for bin in prdb-supervisor prdb-gateway prdb-executor prdb-optimizer prdb-init prdb-maintain prdb-landlock-run prdb-bench prdb-client; do
         install -m 0755 "$bin_dir/$bin" "$exec_root/$bin"
+        patchelf --set-rpath "$runtime_library_path" "$exec_root/$bin"
     done
     install -m 0755 "$REPO_ROOT/engine/tools/with_delegated_cgroup.sh" "$exec_root/with_delegated_cgroup.sh"
     if [[ -f "$sdk_release_src/libprdb_sql.so.1" ]]; then
