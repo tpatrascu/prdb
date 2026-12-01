@@ -44,6 +44,7 @@ forward_tests!(suite_02 => {
     executor_relation_socket_loop_ends_session_without_finalizing -> Result<(), Box<dyn std::error::Error>>,
     information_schema_virtual_scans_round_trip_through_executor_ipc -> Result<(), Box<dyn std::error::Error>>,
     catalog_authorized_scan_builds_its_projection_from_pinned_records -> Result<(), Box<dyn std::error::Error>>,
+    projected_scan_evaluates_policy_on_omitted_columns -> Result<(), Box<dyn std::error::Error>>,
 });
 
 mod suite_03;

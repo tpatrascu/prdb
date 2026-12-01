@@ -9,6 +9,114 @@ use redb::ReadableDatabase;
 
 use super::helpers::*;
 
+pub(super) fn projected_scan_evaluates_policy_on_omitted_columns()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new();
+    let database = initialize(&fixture.path())?;
+    install_relation_discovery_catalog(&database)?;
+    install_second_relation_column(&database)?;
+    let principal = [9; 16];
+    let table = [0x10; 16];
+    let visible_column = [0x66; 16];
+    let policy_column = [0x67; 16];
+    let bool_type = [46; 16];
+    let row_policy = [0xd0; 16];
+    let row_expression = [0xd1; 16];
+    let cell_policy = [0xd2; 16];
+    let cell_expression = [0xd3; 16];
+    let bytea = |value| ScalarValue::Bytea(vec![value]);
+    let write = database.begin_write()?;
+    {
+        let mut catalog = write.open_table(CATALOG)?;
+        let mut grants = write.open_table(schema::GRANTS)?;
+        let (key, payload) =
+            grant_catalog_record(principal, table, 2, 1, table, builtin_owner_id(), 1);
+        catalog.insert(key.as_slice(), payload.as_slice())?;
+        for (direction, id) in [(1, principal), (2, table)] {
+            let mut index_key = vec![direction];
+            index_key.extend_from_slice(&id);
+            index_key.extend_from_slice(&key);
+            grants.insert(index_key.as_slice(), &[][..])?;
+        }
+        let boolean = boolean_type_catalog_write(bool_type)?;
+        for (key, payload) in [
+            (boolean.key, boolean.payload.unwrap()),
+            object_catalog_record_for(bool_type, 2),
+            policy_catalog_record(row_policy, table, 1, 1, Some(row_expression), None),
+            policy_target_catalog_record(row_policy, 1, principal),
+            (
+                catalog_id_key(7, row_expression),
+                expression_catalog_payload_full(
+                    row_expression,
+                    3,
+                    bool_type,
+                    [0; 8],
+                    &[policy_column],
+                    &Expr::Equal(
+                        Box::new(Expr::Field(1)),
+                        Box::new(Expr::Literal(Some(bytea(1)))),
+                    ),
+                )?,
+            ),
+            policy_catalog_record(cell_policy, table, 2, 1, Some(cell_expression), None),
+            policy_target_catalog_record(cell_policy, 1, principal),
+            policy_target_catalog_record(cell_policy, 3, visible_column),
+            (
+                catalog_id_key(7, cell_expression),
+                expression_catalog_payload_full(
+                    cell_expression,
+                    3,
+                    bool_type,
+                    [0; 8],
+                    &[],
+                    &Expr::Literal(Some(ScalarValue::Boolean(true))),
+                )?,
+            ),
+        ] {
+            catalog.insert(key.as_slice(), payload.as_slice())?;
+        }
+    }
+    write.commit()?;
+    let mut seed = InvocationTransaction::begin(&database, [0xd4; 16], principal, 9_999, 3, 1024)?;
+    let table_schema = seed.load_catalog_table_schema(table)?;
+    seed.load_catalog_indexes(&table_schema)?;
+    let encode = |visible, policy| {
+        prdb_engine::tuple::encode_tuple(
+            &table_schema.columns,
+            table_schema.schema_version,
+            &[Some(bytea(visible)), Some(bytea(policy))],
+        )
+    };
+    seed.stage_put(numbered_row_id(table, 1), &encode(11, 1)?)?;
+    seed.stage_put(numbered_row_id(table, 2), &encode(22, 0)?)?;
+    seed.commit()?;
+
+    let mut reader =
+        InvocationTransaction::begin(&database, [0xd5; 16], principal, 9_999, 3, 1024)?;
+    let reader_schema = reader.load_catalog_table_schema(table)?;
+    reader.load_catalog_indexes(&reader_schema)?;
+    reader.stage_put(numbered_row_id(table, 3), &encode(33, 1)?)?;
+    let mut connection = reader.open_executor_metadata_connection();
+    let (relation, _) = connection.resolve_relation("app", "metrics")?.unwrap();
+    let mut cursor = Some(connection.open_relation_scan(&relation, &[visible_column])?);
+    let mut cells = Vec::new();
+    while let Some(next) = cursor {
+        let batch = connection.next_relation_scan_batch(&next, 1, 128)?;
+        cells.extend(batch.rows.into_iter().map(|(_, cells)| cells));
+        cursor = batch.continuation;
+    }
+    assert_eq!(
+        cells,
+        [
+            vec![SanitizedCell::Value(bytea(11))],
+            vec![SanitizedCell::Value(bytea(33))],
+        ]
+    );
+    drop(connection);
+    reader.abort()?;
+    Ok(())
+}
+
 pub(super) fn executor_resolve_relation_ipc_dispatch_returns_only_authorized_handle()
 -> Result<(), Box<dyn std::error::Error>> {
     use prdb_engine::executor_ipc::{
