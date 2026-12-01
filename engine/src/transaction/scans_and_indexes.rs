@@ -882,8 +882,24 @@ impl<'db> InvocationTransaction<'db> {
             if candidate_ids.len() > self.max_authorized_index_range_candidates {
                 return Ok(AuthorizedIndexRangeScan::Unavailable);
             }
-            let mut candidate_ids = candidate_ids.into_iter().collect::<Vec<_>>();
-            candidate_ids.sort_unstable_by_key(|id| id.row);
+            let candidate_ids = if row_limit.is_some() {
+                // Limited scans are used for ordered pagination and early LIMIT.
+                // Their candidates are already in index order and have no overlay.
+                snapshot_candidates
+                    .iter()
+                    .filter_map(|candidate| {
+                        let id = RowId {
+                            table: table_id,
+                            row: candidate.locator.row_id,
+                        };
+                        candidate_ids.remove(&id).then_some(id)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                let mut ids = candidate_ids.into_iter().collect::<Vec<_>>();
+                ids.sort_unstable_by_key(|id| id.row);
+                ids
+            };
             let mut rows = Vec::with_capacity(candidate_ids.len());
             for candidate_id in candidate_ids {
                 if let Some(cells) = self.read_authorized(candidate_id, projection)? {

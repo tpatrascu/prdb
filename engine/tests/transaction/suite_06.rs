@@ -213,6 +213,24 @@ pub(super) fn unique_constraint_uses_its_backing_index_for_invocation_writes()
         policy_driving_columns: &[],
         dependencies: &[],
     };
+    assert_eq!(
+        invocation.scan_catalog_index_range_with_limit(
+            table_id,
+            range_index_id,
+            None,
+            None,
+            Some(2),
+            &projection,
+        )?,
+        prdb_engine::transaction::AuthorizedIndexRangeScan::Rows(vec![
+            (
+                id(245),
+                vec![SanitizedCell::Value(benchmark_value("alternate duplicate"))],
+            ),
+            (id(243), vec![SanitizedCell::Value(benchmark_value("duplicate"))]),
+        ]),
+        "limited scans must preserve index-key order when row IDs sort differently"
+    );
     let visible_row_count = index_profile_rows + 2;
     let expected_small_population = (visible_row_count
         <= prdb_engine::optimizer_cost::SMALL_POPULATION_SCAN_ROWS)
